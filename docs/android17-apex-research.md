@@ -71,3 +71,7 @@ Baseline: upstream v0.4.3 (1a33a74).
 The device tester ran the shorter inline probe using temporary root, unshare -m, mount -o rslave, a check for shared mount groups, and a self-bind/unmount of the exact stock GMS APK. The terminal returned "APEX bind test PASSED". This verifies that the commands completed in the isolated namespace; it does not verify the full committed probe, a distinct source file, global namespace visibility, or restart inheritance. SELinux was previously observed enforcing, but was not queried in this run. No global replacement was attempted.
 
 Next: validate an isolated distinct-source bind using an existing non-GMS APK, compare file identities inside the isolated namespace and PID 1's root, and confirm restoration. This is a mount capability check only, not a package scan or permission test.
+
+### Isolated distinct-source overlay result
+
+Tester ran unshare -m, verified namespace differed from PID 1, set root propagation rslave and checked for shared peer groups. SELinux reported Enforcing. The installed FakeGApps APK was bound over the exact factory GMS APK path in the disposable namespace. Device and inode numbers matched the source after binding, and unmount succeeded. Output: APEX overlay test PASSED. This verifies isolated distinct-source bind capability, not package-manager readability, labeling, global visibility, restart inheritance, or functional microG replacement. No production activation is authorized.
