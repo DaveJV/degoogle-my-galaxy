@@ -75,3 +75,9 @@ Next: validate an isolated distinct-source bind using an existing non-GMS APK, c
 ### Isolated distinct-source overlay result
 
 Tester ran unshare -m, verified namespace differed from PID 1, set root propagation rslave and checked for shared peer groups. SELinux reported Enforcing. The installed FakeGApps APK was bound over the exact factory GMS APK path in the disposable namespace. Device and inode numbers matched the source after binding, and unmount succeeded. Output: APEX overlay test PASSED. This verifies isolated distinct-source bind capability, not package-manager readability, labeling, global visibility, restart inheritance, or functional microG replacement. No production activation is authorized.
+
+### Mount namespace access
+
+Tester successfully entered init (PID 1, mnt:[4026532595]), zygote64 (PID 29873, mnt:[4026535745]) and system_server (PID 30184, mnt:[4026535746]) using nsenter -t PID -m -- readlink /proc/self/ns/mnt. This establishes namespace entry under temporary KernelSU, not mount propagation or package visibility.
+
+Proposed restart-inheritance experiment: self-bind the existing stock apex_manifest.pb file onto itself in the init namespace, only after confirming the canonical APEX mount is private and no marker mount exists. Record visibility in init, zygote and system_server before and after the already-tested Vector soft reboot; check kernel boot ID and namespace/process identities. Remove the unchanged-file marker from any namespaces retaining it; a full reboot clears the transient bind if root or cleanup is lost. This is not a GMS APK or permission replacement. Do not run production activation based on this test alone.
