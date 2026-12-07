@@ -30,11 +30,11 @@ apex_data_policy()
 {
     local helper="$1" path="$2" p
     [ -x "$helper" ] && [ -d "$path" ] && [ ! -L "$path" ] || return 1
-    p="$("$helper" get_policy "$path" 2>/dev/null)" || return 1
-    # Only accept the machine-readable policy ID format from a verified
+    p="$("$helper" "$path" 2>/dev/null)" || return 1
+    # Only accept the machine-readable complete policy hex format from a verified
     # helper. Never equate missing/empty policy output with a match.
     case "$p" in ''|*[!0-9a-f]*) return 1;; esac
-    case "${#p}" in 16|32) ;; *) return 1;; esac
+    case "${#p}" in 24|48) ;; *) return 1;; esac
     printf '%s\n' "$p"
 }
 apex_data_plan()
@@ -55,8 +55,8 @@ apex_data_plan()
     s="$(apex_data_policy "$helper" "$src")" || return 1
     d="$(apex_data_policy "$helper" "$parent")" || return 1
     [ "$s" = "$d" ] || return 1
-    # Matching IDs alone are not sufficient to authorize a copy. The helper
-    # must eventually compare full fscrypt policy metadata, and the caller
+    # Matching policy bytes alone are not sufficient to authorize a copy. The caller
+    # must establish a quiescent framework, and
     # must verify an actual vault directory before writing application data.
     printf '%s %s %s %s\n' "$cls" "$pkg" "$src" "$parent"
 }

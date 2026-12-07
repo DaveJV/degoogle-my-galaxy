@@ -18,7 +18,7 @@ cat > "$tmp/helper" <<'EOF'
 printf '%s\n' "${POLICY:-}"
 EOF
 chmod +x "$tmp/helper"
-export POLICY=0123456789abcdef
+export POLICY=000104000123456789abcdef
 [ "$(apex_data_policy "$tmp/helper" "$tmp")" = "$POLICY" ]
 POLICY=unknown; reject apex_data_policy "$tmp/helper" "$tmp"
 POLICY=; reject apex_data_policy "$tmp/helper" "$tmp"
