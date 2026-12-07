@@ -355,6 +355,10 @@ if [ "$1" = "package" ]; then
                 echo "  versionCode=23484 minSdk=23"
                 echo "  versionName=0.3.4.240913"
                 echo "    userId=10123"
+            else
+                # Stock Play Store has a package dump even with no data update.
+                # Keep the mock realistic for the fail-closed APEX evidence gate.
+                echo "  versionName=stock"
             fi
             exit 0
             ;;

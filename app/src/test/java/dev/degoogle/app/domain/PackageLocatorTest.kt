@@ -83,4 +83,41 @@ class PackageLocatorTest {
         assertEquals("/vendor/priv-app/GmsCore", info.targetDirectory)
         assertTrue(info.safeTarget)
     }
+    @Test
+    fun `Android 17 GMS APEX target is recognized narrowly`() {
+        val target = "/apex/com.google.android.gmssystem/priv-app/PrebuiltGmsCoreVic@362204000"
+        val apk = "$target/PrebuiltGmsCoreVic.apk"
+        val info = PackageLocator.parse("com.google.android.gms", "package:$apk")
+        assertEquals(apk, info.originalSystemPath)
+        assertEquals(target, info.targetDirectory)
+        assertTrue(info.safeTarget)
+        assertFalse(info.copy(packageName = "com.android.vending").safeTarget)
+        listOf(
+            "/apex/com.google.android.gmssystem/priv-app",
+            "/apex/com.google.android.gmssystem/priv-app/OtherApp/base.apk",
+            "/apex/com.android.runtime/priv-app/PrebuiltGmsCoreVic/base.apk",
+            "$target/../OtherApp/base.apk",
+            "$target/nested/base.apk",
+        ).forEach { assertFalse(PackageLocator.isAllowedSystemPath(it)) }
+    }
+    @Test
+    fun APEXFactoryPathUnderDataUpdate() {
+        val target = "/apex/com.google.android.gmssystem/priv-app/PrebuiltGmsCoreVic@362204000"
+        val dump = """
+            codePath=/data/app/~~example/com.google.android.gms-example
+            pkgFlags=[ SYSTEM UPDATED_SYSTEM_APP ]
+            apexModuleName=com.google.android.gmssystem
+            codePath=$target
+            apexModuleName=com.google.android.gmssystem
+        """.trimIndent()
+        val active = "package:/data/app/~~example/com.google.android.gms-example/base.apk"
+        val info = PackageLocator.parse("com.google.android.gms", active, dump)
+        assertTrue(info.hasDataUpdate)
+        assertEquals("$target/PrebuiltGmsCoreVic.apk", info.originalSystemPath)
+        assertEquals(target, info.targetDirectory)
+        assertEquals(null, PackageLocator.parse("com.google.android.gms", active,
+            dump + "\ncodePath=${target.replace("362204000", "362204001")}").originalSystemPath)
+        assertEquals(null, PackageLocator.parse("com.google.android.gms", active,
+            dump.replace("apexModuleName=com.google.android.gmssystem", "")).originalSystemPath)
+    }
 }

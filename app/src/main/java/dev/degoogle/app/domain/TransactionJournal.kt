@@ -1,6 +1,9 @@
 package dev.degoogle.app.domain
 
 import java.io.File
+import java.io.FileOutputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
@@ -55,10 +58,21 @@ class TransactionJournalStore(
     private val json = Json { encodeDefaults = true; ignoreUnknownKeys = true }
 
     fun write(journal: TransactionJournal): Boolean = runCatching {
-        file.parentFile?.mkdirs()
-        val tmp = File(file.parentFile, "${file.name}.tmp")
-        tmp.writeText(json.encodeToString(TransactionJournal.serializer(), journal))
-        if (!tmp.renameTo(file)) error("journal atomic rename failed")
+        val destination = file.absoluteFile
+        val parent = requireNotNull(destination.parentFile)
+        Files.createDirectories(parent.toPath())
+        val tmp = Files.createTempFile(parent.toPath(), "journal-", ".tmp")
+        try {
+            FileOutputStream(tmp.toFile()).use { stream ->
+                stream.write(json.encodeToString(TransactionJournal.serializer(), journal).toByteArray(Charsets.UTF_8))
+                stream.fd.sync()
+            }
+            // File.renameTo cannot reliably replace an existing journal on all hosts.
+            // Never delete the previous journal or fall back to a non-atomic move.
+            Files.move(tmp, destination.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            Files.deleteIfExists(tmp)
+        }
     }.isSuccess
 
     fun update(

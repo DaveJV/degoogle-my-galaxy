@@ -152,6 +152,7 @@ GMS_MAPS_LIB_RELPATH=""
 GSF_PATH=""
 STORE_PATH=""
 STORE_VERSION=""
+GMS_APEX_EVIDENCE=0
 GMS_ACTIVE_CODE_PATH=""
 GMS_ORIGINAL_SYSTEM_PATH=""
 GMS_TARGET_DIRECTORY=""
@@ -161,6 +162,7 @@ GMS_HAS_DATA_UPDATE=0
 GMS_BACKING_PARTITION=""
 GMS_FILESYSTEM_TYPE=""
 GMS_RESOLVED_REAL_PATH=""
+GSF_APEX_EVIDENCE=0
 GSF_ACTIVE_CODE_PATH=""
 GSF_ORIGINAL_SYSTEM_PATH=""
 GSF_TARGET_DIRECTORY=""
@@ -170,6 +172,7 @@ GSF_HAS_DATA_UPDATE=0
 GSF_BACKING_PARTITION=""
 GSF_FILESYSTEM_TYPE=""
 GSF_RESOLVED_REAL_PATH=""
+STORE_APEX_EVIDENCE=0
 STORE_ACTIVE_CODE_PATH=""
 STORE_ORIGINAL_SYSTEM_PATH=""
 STORE_TARGET_DIRECTORY=""
@@ -552,6 +555,9 @@ is_allowed_system_path()
 {
     local path="$1"
     case "$path" in
+        /apex/com.google.android.gmssystem/*)
+            printf '%s\n' "$path" | grep -Eq '^/apex/com[.]google[.]android[.]gmssystem/priv-app/PrebuiltGmsCoreVic(@[0-9]+)?(/[A-Za-z0-9_.-]+[.]apk)?$' || return 1
+            ;;
         /system/*|/system_ext/*|/product/*|/vendor/*|/odm/*|/oem/*|/my_product/*|/mi_ext/*) ;;
         *)
             [ "${DEGOOGLE_TEST_MODE:-0}" = "1" ] || return 1
@@ -566,6 +572,34 @@ is_allowed_system_path()
     esac
     case "$path" in *..*|*/app|*/priv-app) return 1 ;; esac
     [ -n "$(basename "$path")" ] && [ "$(basename "$path")" != "." ]
+}
+
+# Discovery is permitted for diagnostics, but APEX mutation is not validated.
+has_apex_path()
+{
+    local path
+    for path in "$@"; do
+        case "$path" in /apex/*) return 0 ;; esac
+    done
+    return 1
+}
+
+# Membership remains evidence even if the factory APK cannot be resolved.
+dump_has_apex()
+{
+    printf '%s\n' "$1" | awk '/^[[:space:]]*apexModuleName=/ { sub(/^[[:space:]]*apexModuleName=/,""); if ($0 != "" && $0 != "null" && $0 != "none") found=1 } /(^|[[:space:]])(systemCodePath|codePath)=\/apex\// { found=1 } END { exit !found }'
+}
+
+apex_mutation_blocked()
+{
+    local pkg dump path
+    for pkg in "$GMS_PKG" "$GSF_PKG" "$STORE_PKG"; do
+        dump="$(dumpsys package "$pkg" 2>/dev/null)" || return 0
+        path="$(pm_path "$pkg")"
+        if has_apex_path "$path" || dump_has_apex "$dump"; then return 0; fi
+        if [ -n "$path" ] && [ -z "$dump" ]; then return 0; fi
+    done
+    return 1
 }
 
 is_safe_target_directory()
@@ -608,13 +642,31 @@ locate_package()
     paths="$(pm_paths "$pkg")"
     active="$(printf '%s\n' "$paths" | sed '/^$/d' | head -n 1)"
     case "$prefix" in
-        GMS) GMS_PACKAGE_DUMP="$(dumpsys package "$pkg" 2>/dev/null | grep -iE 'versionName=|versionCode=|pkgFlags=|privateFlags=|appId=|userId=|fake_package_signature|UPDATED_SYSTEM_APP|systemCodePath=|^Hidden system packages:|^[[:space:]]+codePath=' || true)"; package_dump="$GMS_PACKAGE_DUMP" ;;
-        GSF|STORE) package_dump="$(dumpsys package "$pkg" 2>/dev/null | grep -E 'UPDATED_SYSTEM_APP|systemCodePath=|^Hidden system packages:|^[[:space:]]+codePath=' || true)" ;;
+        GMS) GMS_PACKAGE_DUMP="$(dumpsys package "$pkg" 2>/dev/null | grep -iE 'versionName=|versionCode=|pkgFlags=|privateFlags=|appId=|userId=|fake_package_signature|UPDATED_SYSTEM_APP|systemCodePath=|apexModuleName=|^Hidden system packages:|^[[:space:]]+codePath=' || true)"; package_dump="$GMS_PACKAGE_DUMP" ;;
+        GSF|STORE) package_dump="$(dumpsys package "$pkg" 2>/dev/null | grep -E 'UPDATED_SYSTEM_APP|systemCodePath=|apexModuleName=|^Hidden system packages:|^[[:space:]]+codePath=' || true)" ;;
+    esac
+    local apex_evidence=0
+    if has_apex_path "$active" || dump_has_apex "$package_dump"; then apex_evidence=1; fi
+    case "$prefix" in
+        GMS) GMS_APEX_EVIDENCE="$apex_evidence";;
+        GSF) GSF_APEX_EVIDENCE="$apex_evidence";;
+        STORE) STORE_APEX_EVIDENCE="$apex_evidence";;
     esac
     original="$(printf '%s\n' "$paths" | while IFS= read -r p; do
         [ -n "$p" ] || continue
         if is_allowed_system_path "$p"; then printf '%s' "$p"; break; fi
     done)"
+    # Android 17 can expose an updated GMS APK in /data/app while its factory
+    # APK lives in a named APEX. Resolve only a unique PM-reported GMS directory.
+    if [ "$prefix" = "GMS" ] && [ -z "$original" ] && printf '%s\n' "$active" | grep -q '^/data/app/' && \
+        printf '%s\n' "$package_dump" | grep -q 'UPDATED_SYSTEM_APP' && \
+        printf '%s\n' "$package_dump" | grep -Eq '^[[:space:]]*apexModuleName=com[.]google[.]android[.]gmssystem$'; then
+        discovered="$(printf '%s\n' "$package_dump" | sed -n 's/^[[:space:]]*codePath=\(\/apex\/com\.google\.android\.gmssystem\/priv-app\/PrebuiltGmsCoreVic[^/[:space:]]*\)$/\1/p' | sort -u)"
+        if is_allowed_system_path "$discovered" && is_safe_target_directory "$discovered" && \
+            global test -f "$discovered/PrebuiltGmsCoreVic.apk"; then
+            original="$discovered/PrebuiltGmsCoreVic.apk"
+        fi
+    fi
     if [ -z "$original" ] && printf '%s\n' "$package_dump" | grep -q 'UPDATED_SYSTEM_APP'; then
         original="$(printf '%s\n' "$package_dump" | sed -n 's/.*systemCodePath=\([^[:space:]]*\).*/\1/p' | head -n 1)"
         if [ -z "$original" ]; then
@@ -734,6 +786,101 @@ fs_root_of()
             if (best != "" && best != "/") print substr(p, length(best) + 1); else print p
         }
     ' "$MOUNTINFO" 2>/dev/null
+}
+
+# Read-only APEX recovery evidence. The mount IDs are namespace-local;
+# compare mountpoints, not IDs. A versioned alias can expose the same APK.
+apex_mountinfo_clear()
+{
+    local file="$1" target="$2" suffix
+    case "$target" in
+        /apex/com.google.android.gmssystem/priv-app/*) ;;
+        *) return 1 ;;
+    esac
+    is_allowed_system_path "$target" || return 1
+    [ -r "$file" ] || return 1
+    suffix="${target#/apex/com.google.android.gmssystem}"
+    awk -v suffix="$suffix" '
+        $5 == "/apex/com.google.android.gmssystem" ||
+        $5 ~ /^\/apex\/com[.]google[.]android[.]gmssystem@[0-9]+$/ {
+            sep=0
+            for (i=7; i<=NF; i++) if ($i == "-") { sep=i; break }
+            if ($4 != "/" || $6 !~ /(^|,)ro(,|$)/ || !sep ||
+                ($(sep+1) != "erofs" && $(sep+1) != "ext4")) invalid=1
+            if ($5 == "/apex/com.google.android.gmssystem") {
+                active++; active_dev=$3
+            } else {
+                alias++; alias_dev=$3
+            }
+        }
+        $5 ~ /^\/apex\/com[.]google[.]android[.]gmssystem(@[0-9]+)?\// {
+            relative=$5
+            sub(/^\/apex\/com[.]google[.]android[.]gmssystem(@[0-9]+)?/, "", relative)
+            # Any mount at or below the APK directory (or its ancestor within
+            # the module) is unresolved evidence; do not delete a payload.
+            if (relative == suffix || index(relative, suffix "/") == 1 ||
+                index(suffix, relative "/") == 1) masked=1
+        }
+        END { exit !(active == 1 && alias == 1 && active_dev == alias_dev && !masked && !invalid) }
+    ' "$file"
+}
+
+# AOSP init retains the default namespace across service restarts.
+# servicemanager is explicitly assigned that namespace. Do not infer the
+# target of an APEX operation from PID 1 or a transient shell alone.
+apex_namespace_snapshot()
+{
+    local role pid ns
+    [ "$(getprop ro.zygote 2>/dev/null)" = "zygote64" ] || return 1
+    for role in init servicemanager zygote64 system_server; do
+        if [ "$role" = init ]; then
+            pid=1
+        else
+            pid="$(pidof "$role" 2>/dev/null)" || return 1
+        fi
+        case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+        ns="$(readlink "/proc/$pid/ns/mnt" 2>/dev/null)" || return 1
+        printf '%s\n' "$ns" | grep -Eq '^mnt:\[[0-9]+\]$' || return 1
+        printf '%s|%s|%s\n' "$role" "$pid" "$ns"
+    done
+}
+
+apex_runtime_anchor()
+{
+    # Read-only candidate selection for the observed Samsung layout:
+    # init and servicemanager share a namespace; zygote and system_server
+    # each have their own. AOSP assigns servicemanager to the default
+    # namespace, but the restart inheritance still requires device proof.
+    # This does not authorize activation.
+    local snapshot after anchor
+    snapshot="$(apex_namespace_snapshot)" || return 1
+    anchor="$(printf '%s\n' "$snapshot" | awk -F'|' '
+        NR == 1 { if ($1 != "init" || $2 != 1) bad=1; init_ns=$3 }
+        NR == 2 { if ($1 != "servicemanager" || $3 != init_ns) bad=1; pid=$2 }
+        NR == 3 { if ($1 != "zygote64" || $3 == init_ns) bad=1; zygote_ns=$3 }
+        NR == 4 { if ($1 != "system_server" || $3 == init_ns || $3 == zygote_ns) bad=1 }
+        seen[$2]++ { bad=1 }
+        END { if (NR == 4 && pid != "" && !bad) print pid; else exit 1 }
+    ')" || return 1
+    after="$(apex_namespace_snapshot)" || return 1
+    [ "$snapshot" = "$after" ] || return 1
+    printf '%s\n' "$anchor"
+}
+
+apex_payloads_can_be_removed()
+{
+    local target="$1" snapshot after
+    case "$target" in /apex/*) ;; *) return 0 ;; esac
+    snapshot="$(apex_namespace_snapshot)" || return 1
+    apex_mountinfo_clear "$MOUNTINFO" "$target" || return 1
+    # Check the selected framework namespaces, even if their
+    # identity differs from PID 1 or from the other anchors.
+    printf '%s\n' "$snapshot" | while IFS='|' read -r role pid ns; do
+        [ -n "$role" ] && [ -n "$pid" ] && [ -n "$ns" ] || exit 1
+        apex_mountinfo_clear "/proc/$pid/mountinfo" "$target" || exit 1
+    done || return 1
+    after="$(apex_namespace_snapshot)" || return 1
+    [ "$snapshot" = "$after" ]
 }
 
 is_mounted()
@@ -1173,9 +1320,9 @@ probe_signature_spoofing()
     if pm help 2>/dev/null | grep -q 'check-permission'; then
         check="$(pm check-permission "$GMS_PKG" android.permission.FAKE_PACKAGE_SIGNATURE 0 2>/dev/null || true)"
     fi
-    if printf '%s\n' "$check" | grep -Eiq 'granted|(^|[^0-9])1([^0-9]|$)' || \
+    if printf '%s\n' "$check" | grep -Eiq '^[[:space:]]*(granted|0)[[:space:]]*$' || \
         [ "$GMS_SIGNATURE_GRANTED" = "1" ]; then
-        cap_set SIGNATURE_SPOOFING PASS "dumpsys package reports FAKE_PACKAGE_SIGNATURE granted to GMS"
+        cap_set SIGNATURE_SPOOFING WARN "FAKE_PACKAGE_SIGNATURE grant reported; functional verification pending"
     elif [ "$GMS_SIGNATURE_MENTIONED" = "1" ]; then
         cap_set SIGNATURE_SPOOFING WARN "special permission is mentioned, but the grant was not confirmed"
     elif fake_path="$(pm path "$FAKEGAPPS_PKG" 2>/dev/null | sed -n 's/^package://p' | head -n 1)" && [ -n "$fake_path" ]; then
@@ -1419,6 +1566,10 @@ probe_capabilities()
             cap_set GSF_MASKABLE PASS "target=${TARGET_GSF:-$PROFILE_GSF}; empty mask active"
         elif [ "$p" = "STORE" ] && [ "$MOUNT_STORE_IS_OURS" = "1" ]; then
             cap_set STORE_MASKABLE PASS "target=${TARGET_STORE:-$PROFILE_STORE}; companion mask active"
+        elif has_apex_path "$active" "$original" "$target" || { [ "$p" = GMS ] && [ "$GMS_APEX_EVIDENCE" = 1 ]; } || { [ "$p" = GSF ] && [ "$GSF_APEX_EVIDENCE" = 1 ]; } || { [ "$p" = STORE ] && [ "$STORE_APEX_EVIDENCE" = 1 ]; }; then
+            local apex_anchor
+            apex_anchor="$(apex_runtime_anchor 2>/dev/null)" || apex_anchor="unresolved"
+            cap_set "${p}_MASKABLE" FAIL "target=$target; original=$original; defaultNamespaceAnchor=$apex_anchor" "$p: APEX-backed package detected; activation is not validated"
         elif preparable_system_update "$p"; then
             cap_set "${p}_MASKABLE" PASS \
                 "active=$active; stock target=$expected; cleanup removes the update before masking"
@@ -1662,6 +1813,7 @@ emit_facts()
     emit STORE_PATH "$STORE_PATH"
     emit STORE_VERSION "$STORE_VERSION"
     emit PREPARATION_INFO "$UPDATE_CLEANUP_INFO"
+    emit GMS_APEX_EVIDENCE "$GMS_APEX_EVIDENCE"
     emit GMS_ACTIVE_CODE_PATH "$GMS_ACTIVE_CODE_PATH"
     emit GMS_ORIGINAL_SYSTEM_PATH "$GMS_ORIGINAL_SYSTEM_PATH"
     emit GMS_TARGET_DIRECTORY "${TARGET_GMS:-$GMS_TARGET_DIRECTORY}"
@@ -1671,6 +1823,7 @@ emit_facts()
     emit GMS_BACKING_PARTITION "$GMS_BACKING_PARTITION"
     emit GMS_FILESYSTEM_TYPE "$GMS_FILESYSTEM_TYPE"
     emit GMS_RESOLVED_REAL_PATH "$GMS_RESOLVED_REAL_PATH"
+    emit GSF_APEX_EVIDENCE "$GSF_APEX_EVIDENCE"
     emit GSF_ACTIVE_CODE_PATH "$GSF_ACTIVE_CODE_PATH"
     emit GSF_ORIGINAL_SYSTEM_PATH "$GSF_ORIGINAL_SYSTEM_PATH"
     emit GSF_TARGET_DIRECTORY "${TARGET_GSF:-$GSF_TARGET_DIRECTORY}"
@@ -1680,6 +1833,7 @@ emit_facts()
     emit GSF_BACKING_PARTITION "$GSF_BACKING_PARTITION"
     emit GSF_FILESYSTEM_TYPE "$GSF_FILESYSTEM_TYPE"
     emit GSF_RESOLVED_REAL_PATH "$GSF_RESOLVED_REAL_PATH"
+    emit STORE_APEX_EVIDENCE "$STORE_APEX_EVIDENCE"
     emit STORE_ACTIVE_CODE_PATH "$STORE_ACTIVE_CODE_PATH"
     emit STORE_ORIGINAL_SYSTEM_PATH "$STORE_ORIGINAL_SYSTEM_PATH"
     emit STORE_TARGET_DIRECTORY "${TARGET_STORE:-$STORE_TARGET_DIRECTORY}"
@@ -1899,6 +2053,12 @@ run_safety_preflight()
     local gms_now gsf_now store_now target free_kb namespace_evidence
     gms_now="$GMS_PATH"; gsf_now="$GSF_PATH"; store_now="$STORE_PATH"
 
+    if has_apex_path "$gms_now" "$gsf_now" "$store_now" "$GMS_ORIGINAL_SYSTEM_PATH" "$GSF_ORIGINAL_SYSTEM_PATH" "$STORE_ORIGINAL_SYSTEM_PATH" "$TARGET_GMS" "$TARGET_GSF" "$TARGET_STORE" || apex_mutation_blocked; then
+        emit PREFLIGHT_STATUS "FAIL"
+        emit PREFLIGHT_REASON "APEX-backed package detected; activation is not validated"
+        return 3
+    fi
+
     case "$SELINUX" in Enforcing|Permissive) ;; *)
         [ "${DEGOOGLE_STRICT_SELINUX_POLICY:-0}" != "1" ] || {
         emit PREFLIGHT_STATUS "FAIL"
@@ -2086,10 +2246,15 @@ _prep_fail()
     if [ -n "$NEW_MOUNTS" ]; then
         say "Rolling back masks applied by this run:"
         for mp in $NEW_MOUNTS; do
-            if global umount "$mp" 2>/dev/null; then
+            if global umount "$mp" 2>/dev/null && ! is_mounted "$mp"; then
                 say "  unmounted: $mp"
             else
                 say "  ERROR unmounting $mp — device is in a partial state. Run restore-stock."
+                continue
+            fi
+            if ! apex_payloads_can_be_removed "$mp"; then
+                say "  APEX mount visibility unresolved; preserving payload at $mp."
+                continue
             fi
             # Remove only APKs placed by this run (never those from a
             # valid pre-existing state).
@@ -2326,6 +2491,9 @@ prepare()
 
     gms_now="$(pm_path "$GMS_PKG")"
     store_now="$(pm_path "$STORE_PKG")"
+    if has_apex_path "$gms_now" "$store_now" "$GMS_ORIGINAL_SYSTEM_PATH" "$GSF_ORIGINAL_SYSTEM_PATH" "$STORE_ORIGINAL_SYSTEM_PATH" "$TARGET_GMS" "$TARGET_GSF" "$TARGET_STORE"; then
+        _prep_fail 3 "APEX-backed package revealed after cleanup; activation is not validated"
+    fi
     path_under_target "$gms_now" "$TARGET_GMS" || _prep_fail 3 "GMS did not return to its system target after removing the update (current: ${gms_now:-missing})."
     path_under_target "$store_now" "$TARGET_STORE" || _prep_fail 3 "Play Store did not return to its system target after removing the update (current: ${store_now:-missing})."
     if [ "$requested_mode" = "MICROG" ]; then
@@ -2643,6 +2811,11 @@ cleanup()
 {
     check_root
     local p g
+    # The caller owns the transaction lock. Check all packages before uninstalling any.
+    if apex_mutation_blocked; then
+        say "ERROR: APEX membership or unresolved package evidence; update removal blocked."
+        return 3
+    fi
     for p in "$GMS_PKG" "$STORE_PKG"; do
         g="$(pm_path "$p")"
         case "$g" in
@@ -3105,10 +3278,16 @@ restore_stock()
     # Package Manager may not see GSF/Store because mounts
     # are active. Resolve targets before any mutation, using the snapshot
     # or a known-good profile; never use dirname on an empty string.
+    if apex_mutation_blocked; then
+        fail 3 "APEX recovery is not validated; preserving current packages and mask payloads"
+    fi
     collect_facts
     [ ! -e "$PM_CACHE_DIR" ] || [ "$CAP_PACKAGE_MANAGER_CACHE_ACCESS_STATUS" = "PASS" ] || \
         fail 3 "Package Manager cache exists but cannot be inspected or modified"
     resolve_rollback_targets || fail 3 "could not resolve all three rollback targets without guessing"
+    if has_apex_path "$TARGET_GMS" "$TARGET_GSF" "$TARGET_STORE"; then
+        fail 3 "APEX recovery target requires namespace-aware rollback; no package changes made"
+    fi
     [ -f "$SNAPSHOT_FILE" ] && DEGOOGLE_OPERATION_ID="$(snapshot_top_field operationId)"
     refresh_mount_facts
 
@@ -3236,10 +3415,16 @@ reindex_stock()
 
     stock_reindex_ready || fail 3 "a verified userspace restart after restore-stock is required before reindexing"
 
+    if apex_mutation_blocked; then
+        fail 3 "APEX recovery is not validated; preserving current packages and mask payloads"
+    fi
     collect_facts
     [ ! -e "$PM_CACHE_DIR" ] || [ "$CAP_PACKAGE_MANAGER_CACHE_ACCESS_STATUS" = "PASS" ] || \
         fail 3 "Package Manager cache exists but cannot be inspected or modified"
     resolve_rollback_targets || fail 3 "could not resolve targets without guessing"
+    if has_apex_path "$TARGET_GMS" "$TARGET_GSF" "$TARGET_STORE"; then
+        fail 3 "APEX recovery target requires namespace-aware rollback; no package changes made"
+    fi
     [ -f "$SNAPSHOT_FILE" ] && DEGOOGLE_OPERATION_ID="$(snapshot_top_field operationId)"
     refresh_mount_facts
 
@@ -3307,6 +3492,11 @@ reindex_stock()
 
 cleanup_known_mask_residue()
 {
+    # PID 1 alone cannot establish that an APEX mask is no longer in use.
+    apex_payloads_can_be_removed "$TARGET_GMS" || {
+        say "ERROR: APEX mount visibility is unresolved; preserving mask payloads."
+        return 1
+    }
     # Never recursively remove /data/local/tmp. Only APKs, the
     # Mapbox library, and directories from the two known layouts are candidates;
     # Unknown files are preserved for diagnostics.
@@ -3343,6 +3533,9 @@ cleanup_residue()
     require_lock
 
     local foreign=""
+    if apex_mutation_blocked; then
+        fail 3 "APEX recovery is not validated; preserving current packages and mask payloads"
+    fi
     collect_facts
     if [ -e "$SNAPSHOT_FILE" ] || [ -e "$JOURNAL_FILE" ]; then
         resolve_rollback_targets || fail 3 "could not resolve recovery targets"
@@ -3352,7 +3545,10 @@ cleanup_residue()
             is_safe_target_directory "$TARGET_STORE" && \
             targets_are_distinct "$TARGET_GMS" "$TARGET_GSF" "$TARGET_STORE" || \
             fail 3 "could not resolve three safe cleanup targets"
-        refresh_mount_facts
+        if has_apex_path "$TARGET_GMS" "$TARGET_GSF" "$TARGET_STORE"; then
+        fail 3 "APEX residue cleanup is not validated; preserving payloads"
+    fi
+    refresh_mount_facts
     fi
     [ -f "$SNAPSHOT_FILE" ] && DEGOOGLE_OPERATION_ID="$(snapshot_top_field operationId)"
     refresh_mount_facts
@@ -3496,6 +3692,12 @@ soft_reboot()
     local source now last attempts cooldown elapsed remaining previous_state restart_identity method selected_identity current_identity
     local power_output power_status
     collect_facts
+    # No restart method has yet been demonstrated to preserve the APEX masks
+    # and temporary root on this layout. Do not let a manual or automatic
+    # fallback bypass the prepare gate.
+    if has_apex_path "$GMS_PATH" "$GMS_ORIGINAL_SYSTEM_PATH" "$TARGET_GMS" || apex_mutation_blocked; then
+        fail_en 5 "APEX-backed GMS restart is not validated; no restart was requested."
+    fi
     source="${DEGOOGLE_REBOOT_SOURCE:-manual}"
     case "$source" in
         automatic|manual) ;;
@@ -3643,6 +3845,8 @@ case "${1:-}" in
         finalize
         ;;
     cleanup)
+        check_root
+        require_lock
         cleanup
         ;;
     cleanup-residue)

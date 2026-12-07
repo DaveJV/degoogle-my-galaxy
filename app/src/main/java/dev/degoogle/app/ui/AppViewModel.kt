@@ -694,7 +694,7 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
      * updates (volta ao base).
      */
     fun removeGmsUpdate() {
-        if (!_ui.value.resultCurrent || _ui.value.refreshing) return
+        if (!_ui.value.resultCurrent || _ui.value.refreshing || _ui.value.facts.hasApexEvidence) return
         val b = backend ?: return
         launchGuarded {
             clearOperationError()

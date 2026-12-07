@@ -16,13 +16,17 @@ data class SystemPackageInfo(
     val backingPartition: String? = null,
     val filesystemType: String? = null,
     val resolvedRealPath: String? = null,
+    val apexEvidence: Boolean = false,
 ) {
+    val hasApexEvidence: Boolean get() = apexEvidence || listOf(activeCodePath, originalSystemPath, targetDirectory).any { it?.startsWith("/apex/") == true }
+
     /** A target is safe only under approved roots and without path traversal. */
     val safeTarget: Boolean
         get() {
             val target = targetDirectory ?: return false
             if (target.contains("..") || target.contains('\\')) return false
-            if (ALLOWED_SYSTEM_ROOTS.none { target.startsWith("$it/") }) return false
+            if (!PackageLocator.isAllowedSystemPath(target)) return false
+            if (target.startsWith("/apex/") && packageName != "com.google.android.gms") return false
             val parent = target.substringBeforeLast('/', "")
             return parent.endsWith("/app") || parent.endsWith("/priv-app")
         }
@@ -87,6 +91,18 @@ class PackageLocator(
             }
         }
         val target = resolvedInfo.targetDirectory ?: return resolvedInfo
+        if (target.startsWith("/apex/") && resolvedInfo.hasDataUpdate) {
+            val original = resolvedInfo.originalSystemPath ?: return resolvedInfo.copy(targetDirectory = null)
+            val verified = executor.execute(
+                listOf("nsenter", "--mount=/proc/1/ns/mnt", "--", "readlink", "-f", original),
+            )
+            val exists = executor.execute(
+                listOf("nsenter", "--mount=/proc/1/ns/mnt", "--", "test", "-f", original),
+            ).succeeded
+            if (!verified.succeeded || verified.stdout.trim() != original || !exists) {
+                return resolvedInfo.copy(originalSystemPath = null, targetDirectory = null)
+            }
+        }
         val globalTarget = executor.execute(
             listOf("nsenter", "--mount=/proc/1/ns/mnt", "--", "readlink", "-f", target),
         ).stdout.trim()
@@ -125,8 +141,19 @@ class PackageLocator(
             }
                 ?.takeIf { isAllowedSystemPath(it, allowedSystemRoots) }
                 ?.let { if (it.endsWith(".apk")) it else "$it/base.apk" }
+            val apexStockPath = if (
+                packageName == "com.google.android.gms" && updatedSystemApp &&
+                active?.startsWith("/data/app/") == true &&
+                dumpsysOutput.lineSequence().any { it.trim() == "apexModuleName=com.google.android.gmssystem" }
+            ) {
+                dumpsysOutput.lineSequence().map(String::trim)
+                    .filter { it.startsWith("codePath=/apex/com.google.android.gmssystem/priv-app/") }
+                    .map { it.removePrefix("codePath=") }
+                    .filter { !it.endsWith(".apk") && isAllowedSystemPath(it, allowedSystemRoots) }
+                    .distinct().toList().singleOrNull()?.let { "$it/PrebuiltGmsCoreVic.apk" }
+            } else null
             val original = paths.firstOrNull { isAllowedSystemPath(it, allowedSystemRoots) }
-                ?: systemCodePath ?: updatedPackagePath
+                ?: apexStockPath ?: systemCodePath ?: updatedPackagePath
             val base = paths.firstOrNull { it.substringAfterLast('/') == "base.apk" } ?: original ?: active
             val target = (original ?: active)?.substringBeforeLast('/', missingDelimiterValue = "")
                 ?.takeIf(String::isNotBlank)
@@ -144,6 +171,11 @@ class PackageLocator(
                 backingPartition = backingPartition,
                 filesystemType = filesystemType,
                 resolvedRealPath = active?.let { realPaths[it] ?: it },
+                apexEvidence = dumpsysOutput.lineSequence().map(String::trim).any {
+                    (it.startsWith("apexModuleName=") && it.substringAfter('=').isNotBlank() &&
+                        it.substringAfter('=') !in setOf("null", "none")) ||
+                        it.startsWith("codePath=/apex/") || it.startsWith("systemCodePath=/apex/")
+                },
             )
         }
 
@@ -156,9 +188,14 @@ class PackageLocator(
 
         fun isDataAppPath(path: String): Boolean = path.startsWith("/data/app/")
 
-        fun isAllowedSystemPath(path: String, roots: List<String> = SystemPackageInfo.ALLOWED_SYSTEM_ROOTS): Boolean =
-            !path.contains("..") && !path.contains('\\') && roots.any { root ->
+        fun isAllowedSystemPath(path: String, roots: List<String> = SystemPackageInfo.ALLOWED_SYSTEM_ROOTS): Boolean {
+            if (path.contains("..") || path.contains('\\')) return false
+            if (path.startsWith("/apex/")) {
+                return Regex("""^/apex/com[.]google[.]android[.]gmssystem/priv-app/PrebuiltGmsCoreVic(@[0-9]+)?(/[A-Za-z0-9_.-]+[.]apk)?$""").matches(path)
+            }
+            return roots.any { root ->
                 path.startsWith("$root/") && path != root && path != "$root/app" && path != "$root/priv-app"
             }
+        }
     }
 }

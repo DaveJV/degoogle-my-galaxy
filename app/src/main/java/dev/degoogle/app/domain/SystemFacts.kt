@@ -81,6 +81,8 @@ data class SystemFacts(
     val gsfTargetPresent: Boolean = true,
     val storeTargetPresent: Boolean = true,
 ) {
+    val hasApexEvidence: Boolean get() = listOf(gmsPackage, gsfPackage, storePackage).any { it?.hasApexEvidence == true } || listOf(gmsPath, gsfPath, storePath).any { it?.startsWith("/apex/") == true }
+
     companion object {
         val EMPTY = SystemFacts(
             rootOk = false, rootManager = "", profileId = "", profileMatch = false,
@@ -126,10 +128,11 @@ object ProbeParser {
                 backingPartition = str("${prefix}_BACKING_PARTITION"),
                 filesystemType = str("${prefix}_FILESYSTEM_TYPE"),
                 resolvedRealPath = str("${prefix}_RESOLVED_REAL_PATH"),
+                apexEvidence = bool("${prefix}_APEX_EVIDENCE"),
             )
             return info.takeIf {
                 it.activeCodePath != null || it.originalSystemPath != null ||
-                    it.targetDirectory != null || it.hasDataUpdate
+                    it.targetDirectory != null || it.hasDataUpdate || it.apexEvidence
             }
         }
 

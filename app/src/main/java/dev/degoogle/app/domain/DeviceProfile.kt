@@ -81,7 +81,5 @@ object DeviceProfiles {
     }
 
     private fun underAllowedRoots(path: String): Boolean =
-        !path.contains("..") && SystemPackageInfo.ALLOWED_SYSTEM_ROOTS.any {
-            path == it || path.startsWith("$it/")
-        }
+        PackageLocator.isAllowedSystemPath(path)
 }

@@ -28,36 +28,44 @@ object SignatureSpoofingEvaluation {
         gmsDigests: List<String>?,
         storeDigests: List<String>?,
         backendResult: CapabilityResult? = null,
+        gmsArchiveDigests: List<String>? = null,
+        storeArchiveDigests: List<String>? = null,
     ): CapabilityResult {
-        val gmsSpoofed = gmsDigests?.any { it.equals(FAKEGAPPS_CERT_SHA256, ignoreCase = true) } == true
-        val storeSpoofed = storeDigests?.any { it.equals(FAKEGAPPS_CERT_SHA256, ignoreCase = true) } == true
-        val gmsMicroG = gmsDigests?.any { it.equals(MICROG_CERT_SHA256, ignoreCase = true) } == true
+        fun googleOnly(digests: List<String>?): Boolean =
+            digests?.size == 1 && digests[0].equals(FAKEGAPPS_CERT_SHA256, ignoreCase = true)
+        fun nonGoogleArchive(digests: List<String>?): Boolean =
+            !digests.isNullOrEmpty() && digests.none { it.equals(FAKEGAPPS_CERT_SHA256, ignoreCase = true) }
 
+        val gmsSpoofed = googleOnly(gmsDigests)
+        val storeSpoofed = googleOnly(storeDigests)
+        val bothArchivesDiffer = nonGoogleArchive(gmsArchiveDigests) && nonGoogleArchive(storeArchiveDigests)
+
+        if (gmsSpoofed && storeSpoofed && bothArchivesDiffer) {
+            return CapabilityResult.pass(
+                "PackageManager returned Google signatures for both packages, unlike their APK archive signatures",
+            )
+        }
         if (gmsSpoofed && storeSpoofed) {
-            return CapabilityResult.pass(
-                "PackageManager returned the FakeGApps signature for GMS and Play Store; " +
-                    "functional verification complete",
+            return CapabilityResult.warn(
+                "Google signatures alone cannot distinguish stock Google apps from spoofed replacements",
             )
         }
-
-        if (gmsMicroG || gmsSpoofed) {
-            return CapabilityResult.pass(
-                "microG active with official signature or verified FakeGApps (gms=${gmsDigests?.joinToString()})",
-            )
-        }
-
-        if (backendResult != null && backendResult.status != CapabilityStatus.FAIL) {
-            return backendResult
-        }
-
         if (gmsDigests.isNullOrEmpty() || storeDigests.isNullOrEmpty()) {
             return CapabilityResult.unknown(
                 "GMS/Play Store signatures could not be read via PackageManager",
             )
         }
-
+        if (gmsSpoofed || storeSpoofed || gmsDigests.any { it.equals(MICROG_CERT_SHA256, ignoreCase = true) }) {
+            return CapabilityResult.warn(
+                "Partial signature evidence; functional spoofing has not been demonstrated for both packages",
+            )
+        }
+        if (backendResult != null && backendResult.status in setOf(CapabilityStatus.PASS, CapabilityStatus.WARN)) {
+            return CapabilityResult.warn("Backend reported possible spoofing support; functional verification pending",
+                backendResult.evidence)
+        }
         return CapabilityResult.fail(
-            "PackageManager does not yet return the spoofed signature for GMS and Play Store",
+            "PackageManager does not return the expected Google signatures",
             "gms=${gmsDigests.joinToString()}; store=${storeDigests.joinToString()}",
         )
     }
@@ -80,12 +88,28 @@ class SignatureSpoofingProbe(
             gmsDigests = readDigests(MicrogPackages.GMS, flags),
             storeDigests = readDigests(MicrogPackages.VENDING, flags),
             backendResult = backendResult,
+            gmsArchiveDigests = readArchiveDigests(MicrogPackages.GMS, flags),
+            storeArchiveDigests = readArchiveDigests(MicrogPackages.VENDING, flags),
         )
     }.getOrElse { error ->
-        backendResult ?: CapabilityResult.unknown(
+        CapabilityResult.unknown(
             "could not run functional verification: ${error.javaClass.simpleName}",
         )
     }
+
+    private fun readArchiveDigests(packageName: String, flags: Int): List<String>? = runCatching {
+        @Suppress("DEPRECATION")
+        val path = packageManager.getApplicationInfo(packageName, 0).sourceDir
+        @Suppress("DEPRECATION")
+        val archive = packageManager.getPackageArchiveInfo(path, flags) ?: return null
+        if (archive.packageName != packageName) return null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            archive.signingInfo?.apkContentsSigners?.map { SignatureSpoofingEvaluation.sha256(it.toByteArray()) }
+        } else {
+            @Suppress("DEPRECATION")
+            archive.signatures?.map { SignatureSpoofingEvaluation.sha256(it.toByteArray()) }
+        }
+    }.getOrNull()
 
     private fun readDigests(packageName: String, flags: Int): List<String>? {
         val info = try {
@@ -97,11 +121,7 @@ class SignatureSpoofingProbe(
 
         val signatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val signingInfo = info.signingInfo ?: return null
-            if (signingInfo.hasMultipleSigners()) {
-                signingInfo.apkContentsSigners
-            } else {
-                signingInfo.signingCertificateHistory
-            }
+            signingInfo.apkContentsSigners
         } else {
             @Suppress("DEPRECATION")
             info.signatures

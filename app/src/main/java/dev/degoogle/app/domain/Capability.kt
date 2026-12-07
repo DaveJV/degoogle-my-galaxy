@@ -225,6 +225,18 @@ object CapabilityEngine {
         requalifyDataUpdate(inferred, Capability.GMS_MASKABLE, facts.gmsPackage, "GMS")
         requalifyDataUpdate(inferred, Capability.GSF_MASKABLE, facts.gsfPackage, "GSF")
         requalifyDataUpdate(inferred, Capability.STORE_MASKABLE, facts.storePackage, "Store")
+        // Recognize APEX paths for diagnostics without granting activation.
+        listOf(
+            Triple(Capability.GMS_MASKABLE, facts.gmsPackage, facts.gmsPath),
+            Triple(Capability.GSF_MASKABLE, facts.gsfPackage, facts.gsfPath),
+            Triple(Capability.STORE_MASKABLE, facts.storePackage, facts.storePath),
+        ).forEach { (capability, info, legacyPath) ->
+            val apex = listOf(legacyPath, info?.activeCodePath, info?.originalSystemPath, info?.targetDirectory)
+                .firstOrNull { it?.startsWith("/apex/") == true }
+            if (apex != null || info?.hasApexEvidence == true) {
+                inferred[capability] = CapabilityResult.fail("APEX-backed package detected; activation is not validated", apex ?: "APEX membership reported")
+            }
+        }
         return CapabilityMatrix(inferred)
     }
 

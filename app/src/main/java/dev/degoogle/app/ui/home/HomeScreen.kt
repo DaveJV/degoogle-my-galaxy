@@ -479,7 +479,7 @@ private fun StockContent(
                                 dev.degoogle.app.domain.Capability.STORE_MASKABLE,
                             ))
                 }
-            if (updateWarning && onlyUpdateWarnings) {
+            if (updateWarning && onlyUpdateWarnings && !f.hasApexEvidence) {
                 Button(
                     onClick = { vm.removeGmsUpdate() },
                     enabled = !ui.operationInProgress,
@@ -940,7 +940,7 @@ private fun ErrorContent(ui: UiState, vm: AppViewModel, onNavigate: (Screen) -> 
 
     val gmsUpdatable = ui.facts.gmsPath?.startsWith("/data/app/") == true ||
         ui.facts.storePath?.startsWith("/data/app/") == true
-    if (gmsUpdatable) {
+    if (gmsUpdatable && !ui.facts.hasApexEvidence) {
         Button(
             onClick = { vm.removeGmsUpdate() },
             modifier = Modifier
