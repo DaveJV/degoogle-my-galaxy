@@ -125,3 +125,9 @@ Device probe v4 returned PASS for isolated read-only APK and permission overlay,
 ### Device package-code backup probe passed
 
 On SM-S928W S928WVLU6EZIF the probe reported successful capture of 12 GMS APKs, seven Play Store APKs and one GSF APK, with matching package identity checks and backup hashes. The verified copies and package-state evidence were retained in a private directory under /data/adb. No package data, registry or mount changes were made. This establishes package-code backup capability; application data, encryption-bound credentials, installer integration and restore execution remain unvalidated. Do not represent this as a complete application backup.
+
+### Application-data protection boundary
+
+Stock APK backup succeeded on device. Application data is a different security boundary: AOSP file-based encryption storage classes distinguish /data/user/0 and /data/misc_ce/0 (user CE) from /data/user_de/0 and /data/misc_de/0 (user DE) and ordinary system-DE directories under /data. Never copy CE application data to /data/adb, shared storage or the legacy microG token export. The Android 17 path must not reuse legacy restore_backup (recursive deletion, chown and relabel) or global package registry invalidation. Added an offline-tested fail-closed path/policy planning library, not a data snapshot implementation. The policy helper contract currently checks a hexadecimal key identifier only; full policy comparison, a protected destination, framework quiescence, backup verification, restore and multiuser handling remain necessary. First supported scope is user 0 only, and credentials cannot be promised to survive signer changes or Keystore invalidation.
+
+Reference: https://source.android.com/docs/security/features/encryption/file-based
