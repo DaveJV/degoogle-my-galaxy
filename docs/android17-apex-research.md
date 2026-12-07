@@ -121,3 +121,7 @@ The first two probes created the APK bind successfully but Toybox and KernelSU B
 ### Inherited mount rollback probe
 
 Device probe v4 returned PASS for isolated read-only APK and permission overlay, unchanged versioned alias, and independent restoration of inherited mounts in both disposable namespaces with no package state changed. This validates controlled parent/child namespace rollback, not exhaustive recovery across live Android tasks. Production activation remains blocked until namespace inventory, pinned namespace handling, package-state preservation, and coordinated restart/recovery are integrated and validated.
+
+### Device package-code backup probe passed
+
+On SM-S928W S928WVLU6EZIF the probe reported successful capture of 12 GMS APKs, seven Play Store APKs and one GSF APK, with matching package identity checks and backup hashes. The verified copies and package-state evidence were retained in a private directory under /data/adb. No package data, registry or mount changes were made. This establishes package-code backup capability; application data, encryption-bound credentials, installer integration and restore execution remain unvalidated. Do not represent this as a complete application backup.
