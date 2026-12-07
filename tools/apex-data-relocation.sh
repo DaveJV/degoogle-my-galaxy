@@ -72,3 +72,48 @@ apex_data_move()
     [ "$(apex_data_policy "$policy" "$dst")" = "$s" ] || return 1
     apex_data_record "$journal/$cls.$pkg" PRESERVED "$src" "$dst" "$identity"
 }
+
+
+# Return only the exact recorded stock inode. The current stock package
+# signer/UID and quiescence must still be established by the coordinator.
+# Never remove, rename or overwrite a newly created app data directory.
+apex_data_return()
+{
+    local cls="$1" pkg="$2" policy="$3" rename="$4" vault="$5" journal="$6"
+    local src parent dst file state identity loc s d
+    src="$(apex_data_plan_path "$cls" 0 "$pkg")" || return 1
+    parent="$(apex_data_vault_parent "$cls" 0)" || return 1
+    case "$vault" in "$parent"/degoogle-apex.*) ;; *) return 1;; esac
+    [ "${vault%/*}" = "$parent" ] || return 1
+    apex_data_private "$vault" && apex_data_private "$journal" || return 1
+    [ -x "$rename" ] || return 1
+    dst="$vault/$pkg"
+    file="$journal/$cls.$pkg"
+    [ -f "$file" ] && [ ! -L "$file" ] || return 1
+    state="$(sed -n 's/^state=//p' "$file")" || return 1
+    identity="$(sed -n 's/^identity=//p' "$file")" || return 1
+    case "$state" in MOVE_INTENT|PRESERVED|RETURN_INTENT|RETURNED) ;; *) return 1;; esac
+    printf '%s\n' "$identity" | grep -Eq '^[0-9]+:[0-9]+:[0-9]+:[0-9]+:[0-7]+$' || return 1
+    [ "$(cat "$file")" = "$(printf 'schema=1\nstate=%s\nsource=%s\nvault=%s\nidentity=%s\n' "$state" "$src" "$dst" "$identity")" ] || return 1
+    loc="$(apex_data_location "$src" "$dst" "$identity")" || return 1
+    d="$(apex_data_policy "$policy" "${src%/*}")" || return 1
+    case "$loc" in
+        SOURCE)
+            # Already returned or never moved.
+            [ "$(apex_data_policy "$policy" "$src")" = "$d" ] || return 1
+            apex_data_record "$file" RETURNED "$src" "$dst" "$identity"
+            ;;
+        VAULT)
+            [ "$state" != RETURNED ] || return 1
+            s="$(apex_data_policy "$policy" "$dst")" || return 1
+            [ "$s" = "$d" ] || return 1
+            apex_data_record "$file" RETURN_INTENT "$src" "$dst" "$identity" || return 1
+            [ "$(apex_data_location "$src" "$dst" "$identity")" = VAULT ] || return 1
+            "$rename" "$dst" "$src" || return 1
+            [ "$(apex_data_location "$src" "$dst" "$identity")" = SOURCE ] || return 1
+            [ "$(apex_data_policy "$policy" "$src")" = "$s" ] || return 1
+            apex_data_record "$file" RETURNED "$src" "$dst" "$identity"
+            ;;
+        *) return 1;;
+    esac
+}
