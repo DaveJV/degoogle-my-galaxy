@@ -27,7 +27,7 @@ apex_txn_id()
 
 apex_txn_owned()
 {
-    local target="$1" source="$2" device="$3" root="$4" row
+    local target="$1" source="$2" device="$3" root="$4" row source_id target_id
     [ -f "$source" ] && [ ! -L "$source" ] && [ -f "$target" ] && [ ! -L "$target" ] || return 1
     row="$(apex_txn_row "$target")" || return 1
     [ -n "$row" ] || return 1
@@ -35,7 +35,9 @@ apex_txn_owned()
     # Compare the recorded root and device, not just a matching basename.
     set -- $row
     [ "$#" = 4 ] && [ "$2" = "$device" ] && [ "$3" = "$root" ] || return 1
-    [ "$(apex_txn_id "$source")" = "$(apex_txn_id "$target")" ] || return 1
+    source_id="$(apex_txn_id "$source")" || return 1
+    target_id="$(apex_txn_id "$target")" || return 1
+    [ -n "$source_id" ] && [ "$source_id" = "$target_id" ] || return 1
     printf '%s\n' "$row"
 }
 
