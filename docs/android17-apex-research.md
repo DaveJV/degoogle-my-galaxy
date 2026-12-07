@@ -65,3 +65,9 @@ Baseline: upstream v0.4.3 (1a33a74).
 
 - Tester reports FakeGApps 6.6 enabled in Vector with System Framework scope and a successful soft reboot. At 16:07:11 Vector logged loading FakeSignatures and injecting system_server (PID 30184); at 16:07:14 daemon Binder was linked; at 16:07:18 KernelSU boot-completed event ran with safemode false. Earlier ART dex2oat64 execution was denied during FakeGApps installation. Vector's StartingSurfaceController hook still throws NoSuchElementException, but the framework continued to boot. Module class load is not proof that signature spoofing is functional.
 - Added tools/apex-isolated-bind-probe.sh: experimental self-bind of the existing factory APK in a disposable mount namespace only. It requires an independent namespace, switches propagation to rslave, inspects mountinfo for shared peer groups, rejects existing overlays, verifies same file identity and unmounts. It neither tests cross-namespace propagation/restart inheritance nor authorizes actual replacement. Device test pending. Activation remains blocked.
+
+### Isolated self-bind result
+
+The device tester ran the shorter inline probe using temporary root, unshare -m, mount -o rslave, a check for shared mount groups, and a self-bind/unmount of the exact stock GMS APK. The terminal returned "APEX bind test PASSED". This verifies that the commands completed in the isolated namespace; it does not verify the full committed probe, a distinct source file, global namespace visibility, or restart inheritance. SELinux was previously observed enforcing, but was not queried in this run. No global replacement was attempted.
+
+Next: validate an isolated distinct-source bind using an existing non-GMS APK, compare file identities inside the isolated namespace and PID 1's root, and confirm restoration. This is a mount capability check only, not a package scan or permission test.
