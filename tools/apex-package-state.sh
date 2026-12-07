@@ -77,3 +77,57 @@ apex_pkg_snapshot()
     printf 'APK_BACKUP_VERIFIED\n' > "$dir/complete" || return 1
     sync
 }
+
+
+# Revalidate an existing device backup immediately before use. Paths come
+# from the current PM query, never from the saved manifest. A prior PASS
+# does not authorize using stale files or a different package identity.
+apex_pkg_verify_copies()
+{
+    local snapshot="$1" paths="$2" path n=0 digest live expected="" line
+    [ -d "$snapshot" ] && [ ! -L "$snapshot" ] || return 1
+    [ -f "$snapshot/apks.tsv" ] && [ ! -L "$snapshot/apks.tsv" ] || return 1
+    [ -n "$paths" ] || return 1
+    while IFS= read -r path; do
+        [ -n "$path" ] && [ -f "$path" ] && [ ! -L "$path" ] || return 1
+        n=$((n+1))
+        [ -f "$snapshot/$n.apk" ] && [ ! -L "$snapshot/$n.apk" ] || return 1
+        digest="$(apex_pkg_hash "$snapshot/$n.apk")" || return 1
+        live="$(apex_pkg_hash "$path")" || return 1
+        [ "$digest" = "$live" ] || return 1
+        line="$(printf '%s\t%s\t%s' "$n.apk" "$digest" "$path")"
+        if [ -z "$expected" ]; then expected="$line"; else
+            expected="$expected
+$line"
+        fi
+    done <<EOF
+$paths
+EOF
+    [ "$n" -gt 0 ] && [ "$(cat "$snapshot/apks.tsv")" = "$expected" ]
+}
+apex_pkg_verify_snapshot()
+{
+    local pkg="$1" dir="$2" snapshot raw paths evidence stable after f
+    case "$pkg" in com.google.android.gms|com.android.vending|com.google.android.gsf) ;; *) return 1;; esac
+    [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
+    [ "$(stat -c '%u:%g:%a' "$dir")" = 0:0:700 ] || return 1
+    snapshot="$dir/$pkg"
+    [ -d "$snapshot" ] && [ ! -L "$snapshot" ] || return 1
+    [ "$(stat -c '%u:%g:%a' "$snapshot")" = 0:0:700 ] || return 1
+    for f in complete identity.before identity.after; do
+        [ -f "$snapshot/$f" ] && [ ! -L "$snapshot/$f" ] || return 1
+    done
+    [ "$(cat "$snapshot/complete")" = APK_BACKUP_VERIFIED ] || return 1
+    cmp -s "$snapshot/identity.before" "$snapshot/identity.after" || return 1
+    raw="$(timeout 20 pm path "$pkg")" || return 1
+    paths="$(apex_pkg_paths "$pkg" "$raw")" || return 1
+    evidence="$(timeout 30 dumpsys package "$pkg")" || return 1
+    printf '%s\n' "$evidence" | grep -Fq "Package [$pkg]" || return 1
+    stable="$(printf '%s\n' "$evidence" | grep -E '^[[:space:]]*(codePath=|versionCode=|versionName=|userId=|appId=|signatures=|pkgFlags=|privateFlags=|User [0-9]+:)')" || return 1
+    [ -n "$stable" ] && [ "$stable" = "$(cat "$snapshot/identity.before")" ] || return 1
+    apex_pkg_verify_copies "$snapshot" "$paths" || return 1
+    [ "$raw" = "$(timeout 20 pm path "$pkg")" ] || return 1
+    evidence="$(timeout 30 dumpsys package "$pkg")" || return 1
+    after="$(printf '%s\n' "$evidence" | grep -E '^[[:space:]]*(codePath=|versionCode=|versionName=|userId=|appId=|signatures=|pkgFlags=|privateFlags=|User [0-9]+:)')" || return 1
+    [ "$stable" = "$after" ]
+}
