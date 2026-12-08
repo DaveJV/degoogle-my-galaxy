@@ -34,12 +34,12 @@ apex_worker_lock()
         # The launcher passed its held lock on fd 9 (same open file
         # description), so there is no unlocked gap between them.
         unset APEX_LOCK_INHERITED
-        flock -n 9 || return 1
+        flock -n 9 9>&9 || return 1
     else
         (umask 077; : >> "$APEX_LOCK_FILE") || return 1
         exec 9>>"$APEX_LOCK_FILE" || return 1
     fi
-    until flock -n 9; do
+    until flock -n 9 9>&9; do
         n=$((n+1))
         if [ "$n" -ge "${APEX_LOCK_TRIES:-10}" ]; then exec 9>&-; return 1; fi
         apex_sleep 1
@@ -59,7 +59,7 @@ apex_worker_unlock()
 apex_worker_lock_alive()
 {
     [ -f "$APEX_LOCK_FILE" ] || return 1
-    ! ( exec 8>>"$APEX_LOCK_FILE" && flock -n 8 ) 2>/dev/null
+    ! ( exec 8>>"$APEX_LOCK_FILE" && flock -n 8 8>&8 ) 2>/dev/null
 }
 
 apex_worker_result()
@@ -137,7 +137,7 @@ apex_worker_launch()
     # recovery, and the self-copy cannot race another worker.
     phase="$(apex_coord_state)" && [ "$phase" != NEW ] && apex_worker_install_self "$self" ||
         { apex_worker_unlock; echo 'FAIL: transaction not recoverable from here' >&2; return 1; }
-    APEX_LOCK_INHERITED=1 setsid sh "$APEX_WORKER" _supervise "$mode" </dev/null >>"$APEX_COORD_DIR/worker.log" 2>&1 &
+    APEX_LOCK_INHERITED=1 setsid sh "$APEX_WORKER" _supervise "$mode" 9>&9 </dev/null >>"$APEX_COORD_DIR/worker.log" 2>&1 &
     apex_worker_unlock
     apex_worker_emit APEX_LAUNCHED "$mode"
 }
@@ -223,7 +223,7 @@ apex_worker_activate()
     apex_worker_require_scope || return 1
     apex_worker_lock || { echo 'FAIL: worker lock held' >&2; return 1; }
     if apex_worker_stage "$@"; then
-        APEX_LOCK_INHERITED=1 setsid sh "$APEX_WORKER" _supervise activate </dev/null >>"$APEX_COORD_DIR/worker.log" 2>&1 &
+        APEX_LOCK_INHERITED=1 setsid sh "$APEX_WORKER" _supervise activate 9>&9 </dev/null >>"$APEX_COORD_DIR/worker.log" 2>&1 &
         apex_worker_unlock
         apex_worker_emit APEX_LAUNCHED activate
         echo "Supervisor started. Watch: sh $APEX_WORKER status ; log: $APEX_COORD_DIR/worker.log" >&2
