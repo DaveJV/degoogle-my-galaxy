@@ -44,3 +44,40 @@ printf two > "$tmp/live2"
 printf 'extra\n' >> "$tmp/backup/apks.tsv"
 reject apex_pkg_verify_copies "$tmp/backup" "$paths"
 echo '5 backup freshness checks passed'
+
+
+# Android dumpsys package can exceed Linux's maximum length for one argv.
+# Verify the exact capture/compare path using a large fixture, not a shell
+# variable passed to an external printf. No real Android paths are touched.
+fixture="$tmp/full"
+pkg=com.google.android.gms
+mkdir -p "$fixture/$pkg"
+printf 'stock' > "$fixture/live.apk"
+command cp "$fixture/live.apk" "$fixture/$pkg/1.apk"
+printf '1.apk\t%s\t%s\n' "$(apex_pkg_hash "$fixture/live.apk")" "$fixture/live.apk" > "$fixture/$pkg/apks.tsv"
+printf 'APK_BACKUP_VERIFIED\n' > "$fixture/$pkg/complete"
+printf '    appId=10270\n    versionCode=123\n' > "$fixture/$pkg/identity.before"
+command cp "$fixture/$pkg/identity.before" "$fixture/$pkg/identity.after"
+{
+    printf '  Package [%s]\n' "$pkg"
+    cat "$fixture/$pkg/identity.before"
+    awk 'BEGIN { for (i=0;i<20000;i++) print "  unrelated package dump metadata" }'
+} > "$fixture/dump"
+stat() {
+    if [ "$1" = -c ] && [ "$2" = '%u:%g:%a' ]; then printf '0:0:700\n'; else command stat "$@"; fi
+}
+timeout() {
+    case "$2:$3" in
+        pm:path) printf 'package:%s\n' "$fixture/live.apk";;
+        dumpsys:package) cat "$fixture/dump";;
+        *) return 1;;
+    esac
+}
+apex_pkg_paths() {
+    [ "$1" = com.google.android.gms ] && [ "$2" = "package:$fixture/live.apk" ] || return 1
+    printf '%s\n' "$fixture/live.apk"
+}
+apex_pkg_verify_snapshot "$pkg" "$fixture"
+printf '    appId=99999\n' >> "$fixture/dump"
+reject apex_pkg_verify_snapshot "$pkg" "$fixture"
+echo 'PASS: oversized package dump and stale identity regression'

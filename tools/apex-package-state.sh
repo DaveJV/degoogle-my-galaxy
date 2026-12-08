@@ -106,8 +106,8 @@ EOF
     [ "$n" -gt 0 ] && [ "$(cat "$snapshot/apks.tsv")" = "$expected" ]
 }
 apex_pkg_verify_snapshot()
-{
-    local pkg="$1" dir="$2" snapshot raw paths evidence stable after f
+(
+    local pkg="$1" dir="$2" snapshot raw paths f work
     case "$pkg" in com.google.android.gms|com.android.vending|com.google.android.gsf) ;; *) return 1;; esac
     [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
     [ "$(stat -c '%u:%g:%a' "$dir")" = 0:0:700 ] || return 1
@@ -121,13 +121,15 @@ apex_pkg_verify_snapshot()
     cmp -s "$snapshot/identity.before" "$snapshot/identity.after" || return 1
     raw="$(timeout 20 pm path "$pkg")" || return 1
     paths="$(apex_pkg_paths "$pkg" "$raw")" || return 1
-    evidence="$(timeout 30 dumpsys package "$pkg")" || return 1
-    printf '%s\n' "$evidence" | grep -Fq "Package [$pkg]" || return 1
-    stable="$(printf '%s\n' "$evidence" | grep -E '^[[:space:]]*(codePath=|versionCode=|versionName=|userId=|appId=|signatures=|pkgFlags=|privateFlags=|User [0-9]+:)')" || return 1
-    [ -n "$stable" ] && [ "$stable" = "$(cat "$snapshot/identity.before")" ] || return 1
+    work="$(mktemp -d "$dir/.verify.XXXXXX")" || return 1
+    trap 'rm -f "$work/before" "$work/after" "$work/identity"; rmdir "$work"' EXIT
+    timeout 30 dumpsys package "$pkg" > "$work/before" || return 1
+    grep -Fq "Package [$pkg]" "$work/before" || return 1
+    grep -E '^[[:space:]]*(codePath=|versionCode=|versionName=|userId=|appId=|signatures=|pkgFlags=|privateFlags=|User [0-9]+:)' "$work/before" > "$work/identity" || return 1
+    cmp -s "$work/identity" "$snapshot/identity.before" || return 1
     apex_pkg_verify_copies "$snapshot" "$paths" || return 1
     [ "$raw" = "$(timeout 20 pm path "$pkg")" ] || return 1
-    evidence="$(timeout 30 dumpsys package "$pkg")" || return 1
-    after="$(printf '%s\n' "$evidence" | grep -E '^[[:space:]]*(codePath=|versionCode=|versionName=|userId=|appId=|signatures=|pkgFlags=|privateFlags=|User [0-9]+:)')" || return 1
-    [ "$stable" = "$after" ]
-}
+    timeout 30 dumpsys package "$pkg" > "$work/after" || return 1
+    grep -E '^[[:space:]]*(codePath=|versionCode=|versionName=|userId=|appId=|signatures=|pkgFlags=|privateFlags=|User [0-9]+:)' "$work/after" > "$work/identity" || return 1
+    cmp -s "$work/identity" "$snapshot/identity.before"
+)
