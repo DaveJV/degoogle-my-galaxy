@@ -82,6 +82,10 @@ class ApexTransactionStatusTest {
         assertEquals(ApexAction.BLOCKED, ApexTransactionStatus.parse(present("FUTURE_PHASE", "RESTORE_REQUIRED"))!!.action)
         assertEquals(ApexAction.RESTORE_REQUIRED, ApexTransactionStatus.parse(present("ABORT_STARTING", "RESTORE_REQUIRED"))!!.action)
         assertEquals(ApexAction.NONE, ApexTransactionStatus.parse(present("RESTORED", "NONE"))!!.action)
+        val staged = ApexTransactionStatus.parse(present("NEW", "NONE"))!!
+        assertEquals(ApexAction.BLOCKED, staged.action)
+        assertTrue(staged.supersedesLegacyActions)
+        assertTrue(ApexTransactionStatus.parse(present("NEW", "BLOCKED"))!!.supersedesLegacyActions)
     }
 
     @Test

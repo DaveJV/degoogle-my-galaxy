@@ -301,6 +301,25 @@ require_lock()
         exit 3
     fi
     trap 'rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT INT TERM
+    # Checked after taking the lock; APEX staging creates its directory before
+    # checking this lock, so at least one side always sees the other.
+    apex_transaction_gate
+}
+
+# Legacy mutations never run beside an Android 17 GMS APEX transaction.
+# Only a finished (ABORTED or RESTORED) transaction is compatible.
+APEX_TRANSACTION_DIR="${DEGOOGLE_APEX_COORD_DIR:-/data/adb/degoogle-apex}"
+apex_transaction_gate()
+{
+    local phase=""
+    if [ -e "$APEX_TRANSACTION_DIR" ] || [ -L "$APEX_TRANSACTION_DIR" ]; then
+        [ -f "$APEX_TRANSACTION_DIR/phase" ] && phase="$(cat "$APEX_TRANSACTION_DIR/phase" 2>/dev/null)"
+        case "$phase" in
+            ABORTED|RESTORED) ;;
+            *) say "ERROR: an Android 17 GMS APEX transaction is open; use its restore action."
+               exit 3;;
+        esac
+    fi
 }
 
 unlock()
@@ -2622,6 +2641,7 @@ appop_ok()
 finalize()
 {
     check_root
+    apex_transaction_gate
 
     # The package may be in a different directory in experimental mode; post-boot
     # validation must use the locator from the same transaction.
@@ -3689,6 +3709,7 @@ post_boot_validate()
 soft_reboot()
 {
     check_root
+    apex_transaction_gate
     local source now last attempts cooldown elapsed remaining previous_state restart_identity method selected_identity current_identity
     local power_output power_status
     collect_facts

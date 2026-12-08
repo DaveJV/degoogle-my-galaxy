@@ -172,5 +172,18 @@ for field in active original target; do
 done
 restart_guard /product/priv-app/GmsCore/base.apk '' ''
 ok
+# Legacy mutations refuse to run beside an open APEX transaction.
+sed -n '/^APEX_TRANSACTION_DIR=/,/^}/p' "$BACKEND" > "$TMP/gate.sh"
+say() { :; }
+DEGOOGLE_APEX_COORD_DIR="$TMP/apex-txn"
+. "$TMP/gate.sh"
+( apex_transaction_gate ) || { echo 'gate refused without a transaction'; exit 1; }; ok
+mkdir "$TMP/apex-txn"
+if ( apex_transaction_gate ); then echo 'gate allowed staged transaction'; exit 1; fi; ok
+printf 'ACTIVE\n' > "$TMP/apex-txn/phase"
+if ( apex_transaction_gate ); then echo 'gate allowed active transaction'; exit 1; fi; ok
+printf 'RESTORED\n' > "$TMP/apex-txn/phase"
+( apex_transaction_gate ) || { echo 'gate refused restored transaction'; exit 1; }; ok
+grep -q '^    apex_transaction_gate$' "$BACKEND" && [ "$(grep -c '^    apex_transaction_gate$' "$BACKEND")" = 3 ]; ok
 cmp "$BACKEND" "$ROOT/app/src/main/assets/root/degoogle.sh"
 printf '%s APEX backend assertions passed; asset parity confirmed.\n' "$PASS"

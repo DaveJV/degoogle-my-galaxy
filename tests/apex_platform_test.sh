@@ -177,6 +177,10 @@ extra_pin='mnt:[5]'; apex_platform_unbind; ok
 extra_pin='mnt:[99]'; reject apex_platform_unbind; extra_pin=""; ok
 zygote=stopped; server=""; : > "$calls"; apex_platform_start_stock >/dev/null 2>&1 || true
 grep -q '_ns-rows$' "$calls"; ok
+# A surviving GMS process with zygote stopped blocks start instead of skipping the sweep.
+zygote=stopped; server=""; printf 'Name:\tz\nUid:\t10270\t10270\t10270\t10270\n' > "$APEX_PROC/100/status"
+: > "$calls"; reject apex_platform_start_stock; ! grep -qx start "$calls"
+printf 'Name:\tx\nUid:\t0\t0\t0\t0\n' > "$APEX_PROC/100/status"; ok
 zygote=stopped; server=""; remaining_rows=1; : > "$calls"; reject apex_platform_start_stock; ! grep -qx start "$calls"; remaining_rows=0; ok
 apex_ns_inventory() { return 1; }; reject apex_platform_unbind; ok
 
@@ -260,6 +264,13 @@ apex_platform_accounts_ok; [ ! -s "$APEX_COORD_DIR/events" ]; ok
 acct_type=com.example; reject apex_platform_accounts_ok; grep -q '^ACCOUNTS_CHANGED expected=2:' "$APEX_COORD_DIR/events"; ok
 acct_type=com.google; dump_ok=0; : > "$APEX_COORD_DIR/events"; reject apex_platform_accounts_ok
 grep -qx ACCOUNTS_UNREADABLE "$APEX_COORD_DIR/events"; reject apex_platform_accounts; dump_ok=1; ok
+# A dumpsys timeout marker or a truncated row list fails even with exit 0.
+dumpsys() { printf 'User UserInfo{0:Owner:c13}:\n  Accounts: 2\n    Account {name=a, type=com.google}\n*** SERVICE '"'"'account'"'"' DUMP TIMEOUT (10000ms) EXPIRED ***\n'; }
+reject apex_platform_accounts; ok
+dumpsys() { printf 'User UserInfo{0:Owner:c13}:\n  Accounts: 2\n    Account {name=a, type=com.google}\n\n  Active Sessions: 0\n'; }
+reject apex_platform_accounts; ok
+dumpsys() { printf 'User UserInfo{0:Owner:c13}:\n  Accounts: 0\n\n  Active Sessions: 0\n'; }
+[ "$(apex_platform_accounts | cut -d: -f1)" = 0 ]; ok
 # A dump without the owner header (partial output) is not a count of zero.
 dumpsys() { printf '  Accounts: 0\n'; }; reject apex_platform_accounts; [ ! -e "$APEX_COORD_DIR/.accounts" ]; ok
 

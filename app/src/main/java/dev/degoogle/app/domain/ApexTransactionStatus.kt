@@ -55,7 +55,7 @@ data class ApexTransactionStatus(
             nativeLibsUnavailable = false,
         )
 
-        private val RESTING = setOf("NEW", "ABORTED", "RESTORED")
+        private val RESTING = setOf("ABORTED", "RESTORED")
         private val INTERRUPTED = setOf(
             "PREPARED", "QUIESCING", "QUIESCED", "PRESERVING", "PRESERVED", "BINDING", "BOUND",
             "STARTING", "ABORTING", "ABORT_STARTING", "REBOOTED",
@@ -63,7 +63,7 @@ data class ApexTransactionStatus(
             "RESTORE_STOCK_VERIFIED", "RESTORE_DATA_QUIESCING", "RESTORE_DATA_RETURNING",
             "RESTORE_FINAL_START",
         )
-        private val KNOWN = RESTING + INTERRUPTED + "ACTIVE"
+        private val KNOWN = RESTING + INTERRUPTED + "ACTIVE" + "NEW"
 
         /** Only phase/action pairs the worker can legitimately report. */
         private fun consistent(phase: String, action: ApexAction): Boolean = when (action) {

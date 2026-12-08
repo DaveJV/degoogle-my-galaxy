@@ -317,8 +317,8 @@ apex_platform_bind()
 # first prove no bind survives anywhere.
 apex_platform_start_stock()
 {
-    if apex_platform_stopped; then
-        apex_platform_all_clear || return 1
+    if [ "$(getprop init.svc.zygote)" != running ]; then
+        apex_platform_stopped && apex_platform_all_clear || return 1
     fi
     apex_platform_start
 }
@@ -431,9 +431,21 @@ apex_platform_accounts()
 {
     local f="$APEX_COORD_DIR/.accounts" list n
     if ! timeout 30 dumpsys account > "$f" 2>/dev/null; then rm -f "$f"; return 1; fi
-    [ "$(grep -c '^User UserInfo{' "$f")" = 1 ] && grep -q '^User UserInfo{0:' "$f" &&
-        grep -Eq '^[[:space:]]+Accounts: [0-9]+$' "$f" || { rm -f "$f"; return 1; }
-    list="$(grep -o 'Account {name=[^}]*, type=com[.]google}' "$f" | LC_ALL=C sort -u)"
+    # dumpsys reports a service timeout in its output and still exits 0.
+    if grep -Eq 'DUMP TIMEOUT|Can.t find service' "$f"; then rm -f "$f"; return 1; fi
+    [ "$(grep -c '^User UserInfo{' "$f")" = 1 ] && grep -q '^User UserInfo{0:' "$f" || { rm -f "$f"; return 1; }
+    # Exactly the declared number of account rows must follow the owner's
+    # "Accounts: N" header; a truncated dump fails instead of matching.
+    list="$(awk '
+        /^User UserInfo\{0:/ { user=1; next }
+        user && !seen && /^[[:space:]]+Accounts: [0-9]+$/ { want=$2+0; seen=1; if (want==0) done=1; next }
+        seen && !done {
+            if ($0 !~ /^[[:space:]]+Account \{name=.*, type=[^}]*\}$/) { bad=1; exit }
+            n++; if ($0 ~ /, type=com[.]google\}$/) { sub(/^[[:space:]]+/, ""); print }
+            if (n==want) done=1
+        }
+        END { exit !(seen && done && !bad) }' "$f")" || { rm -f "$f"; return 1; }
+    list="$(printf '%s\n' "$list" | sed '/^$/d' | LC_ALL=C sort -u)"
     rm -f "$f"
     if [ -z "$list" ]; then n=0; else n="$(printf '%s\n' "$list" | wc -l | tr -d ' ')"; fi
     printf '%s:%s\n' "$n" "$(printf '%s\n' "$list" | sha256sum | cut -d' ' -f1)"

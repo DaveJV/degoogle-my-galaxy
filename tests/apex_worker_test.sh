@@ -36,6 +36,7 @@ mkdir -p "$APEX_COORD_DIR"; echo "$cur_boot" > "$APEX_COORD_DIR/epoch"
 echo ACTIVE > "$APEX_COORD_DIR/phase"
 [ "$(st APEX_ACTION)" = RESTORE_OPTIONAL ] && [ "$(st APEX_LIMITATION)" = NATIVE_LIBS_UNAVAILABLE ]; ok
 [ "$(st APEX_BOOT_CHANGED)" = 0 ] && [ "$(st APEX_RUNNING)" = 0 ]; ok
+echo NEW > "$APEX_COORD_DIR/phase"; [ "$(st APEX_ACTION)" = BLOCKED ]; ok
 echo RESTORE_INSTALLING > "$APEX_COORD_DIR/phase"; echo BLOCKED:RESTORE_INSTALLING > "$APEX_COORD_DIR/result"
 cur_boot=bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb
 [ "$(st APEX_ACTION)" = RESTORE_REQUIRED ] && [ "$(st APEX_BOOT_CHANGED)" = 1 ]; ok
@@ -73,37 +74,45 @@ uid=1000; reject apex_worker_launch restore "$tmp/worker.sh" 2>/dev/null; uid=0;
 fp=other; reject apex_worker_launch restore "$tmp/worker.sh" 2>/dev/null; fp="$APEX_FINGERPRINT"; ok
 : > "$APEX_LOCK_FILE"; : > "$holder"
 reject apex_worker_launch restore "$tmp/worker.sh" 2>/dev/null; rm -f "$holder"; ok
-launched=""; setsid() { launched="$*"; }
+launched=""; setsid() { launched="$* inherited=${APEX_LOCK_INHERITED:-0}"; }
+echo NEW > "$APEX_COORD_DIR/phase"
+reject apex_worker_launch restore "$tmp/worker.sh" 2>/dev/null; [ -z "$launched" ] && [ ! -e "$holder" ]; ok
+echo RESTORE_INSTALLING > "$APEX_COORD_DIR/phase"; claim=1
 apex_worker_launch restore "$tmp/worker.sh" >/dev/null
-[ "$launched" = "sh $APEX_COORD_DIR/worker.sh _supervise restore" ] && cmp -s "$tmp/worker.sh" "$APEX_COORD_DIR/worker.sh"; ok
+[ "$launched" = "sh $APEX_COORD_DIR/worker.sh _supervise restore inherited=1" ] && cmp -s "$tmp/worker.sh" "$APEX_COORD_DIR/worker.sh"; ok
+rm -f "$holder"; claim=0
+# The supervisor reuses the inherited, already held descriptor.
+: > "$holder"; APEX_LOCK_INHERITED=1; flock() { [ "$1" = -n ] && [ "$2" = 9 ]; }
+apex_worker_lock; [ -z "${APEX_LOCK_INHERITED:-}" ]; rm -f "$holder"; ok
+flock() {
+    [ "$1" = -n ] || return 2
+    if [ -e "$holder" ]; then return 1; fi
+    [ "${claim:-1}" = 1 ] && : > "$holder"
+    return 0
+}
 
-# ---- watchdog: one journal-driven recovery once the lock is free
+# ---- watchdog: one journal-driven recovery once the lock is free; a long stop
+# is recorded, never answered with a PID signal.
 calls="$tmp/calls"; : > "$calls"
-apex_worker_supervise() { echo "supervise $1 tries=${APEX_LOCK_TRIES:-}" >> "$calls"; return "${sup_rc:-0}"; }
+apex_worker_supervise() { echo "supervise $1 tries=${APEX_LOCK_TRIES:-}" >> "$calls"; return 0; }
 kill() { echo "kill $*" >> "$calls"; }
-echo ACTIVE > "$APEX_COORD_DIR/phase"; apex_worker_watchdog 4242 900; [ ! -s "$calls" ]; ok
-echo RESTORE_UNBINDING > "$APEX_COORD_DIR/phase"; apex_worker_watchdog 4242 900
+echo ACTIVE > "$APEX_COORD_DIR/phase"; apex_worker_watchdog; [ ! -s "$calls" ]; ok
+echo RESTORE_UNBINDING > "$APEX_COORD_DIR/phase"; apex_worker_watchdog
 [ "$(cat "$calls")" = 'supervise watchdog-recover tries=1' ]; ok
 # Losing the takeover race keeps watching instead of running twice.
 : > "$calls"
 apex_worker_lock_alive() { return 1; }
 apex_worker_supervise() { echo "supervise $1" >> "$calls"; echo RESTORED > "$APEX_COORD_DIR/phase"; return 3; }
-apex_worker_watchdog 4242 900; [ "$(grep -c supervise "$calls")" = 1 ]; ok
+apex_worker_watchdog; [ "$(grep -c supervise "$calls")" = 1 ]; ok
 apex_worker_supervise() { echo "supervise $1 tries=${APEX_LOCK_TRIES:-}" >> "$calls"; return 0; }
 echo RESTORE_UNBINDING > "$APEX_COORD_DIR/phase"
-# A live supervisor holding Android stopped past the deadline is signalled once,
-# and only if the PID still has the recorded start time.
-: > "$calls"; zygote=stopped; APEX_STOP_DEADLINE=-1
-apex_worker_lock_alive() { [ "$(grep -c kill "$calls")" -lt 1 ] || [ ! -e "$tmp/released" ]; }
-date() { touch "$tmp/released"; echo 100; }
-apex_worker_watchdog 4242 900
-head -1 "$calls" | grep -qx 'kill -TERM 4242' && tail -1 "$calls" | grep -q '^supervise watchdog-recover'; ok
-rm -f "$tmp/released"; : > "$calls"
+: > "$calls"; : > "$APEX_COORD_DIR/events"; zygote=stopped; APEX_STOP_DEADLINE=-1
 apex_worker_lock_alive() { [ ! -e "$tmp/released" ]; }
-date() { [ -e "$tmp/tick" ] && touch "$tmp/released"; touch "$tmp/tick"; echo 100; }
-apex_worker_watchdog 4242 777
+date() { [ "$(grep -c WATCHDOG_DEADLINE "$APEX_COORD_DIR/events")" -ge 1 ] && touch "$tmp/released"; echo 100; }
+apex_worker_watchdog
 ! grep -q '^kill' "$calls" && grep -q '^supervise' "$calls"; ok
-rm -f "$tmp/released" "$tmp/tick"
+[ "$(grep -c WATCHDOG_DEADLINE "$APEX_COORD_DIR/events")" = 1 ]; ok
+rm -f "$tmp/released"; unset -f date
 
 # ---- discard only a never-started transaction with empty vaults, under the lock
 . "$tmp/worker.sh"

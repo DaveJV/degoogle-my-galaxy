@@ -30,8 +30,15 @@ APEX_LOCK_FILE="${APEX_LOCK_FILE:-/data/adb/degoogle-apex.lock}"
 apex_worker_lock()
 {
     local n=0 me="${APEX_SELF_PID:-$$}"
-    (umask 077; : >> "$APEX_LOCK_FILE") || return 1
-    exec 9>>"$APEX_LOCK_FILE" || return 1
+    if [ "${APEX_LOCK_INHERITED:-0}" = 1 ]; then
+        # The launcher passed its held lock on fd 9 (same open file
+        # description), so there is no unlocked gap between them.
+        unset APEX_LOCK_INHERITED
+        flock -n 9 || return 1
+    else
+        (umask 077; : >> "$APEX_LOCK_FILE") || return 1
+        exec 9>>"$APEX_LOCK_FILE" || return 1
+    fi
     until flock -n 9; do
         n=$((n+1))
         if [ "$n" -ge "${APEX_LOCK_TRIES:-10}" ]; then exec 9>&-; return 1; fi
@@ -85,7 +92,8 @@ apex_worker_status()
     apex_coord_boot_changed && changed=1
     [ -f "$APEX_COORD_DIR/result" ] && result="$(head -n 1 "$APEX_COORD_DIR/result")"
     case "$phase" in
-        NEW|ABORTED|RESTORED) action=NONE;;
+        ABORTED|RESTORED) action=NONE;;
+        NEW) action=BLOCKED;;
         ACTIVE) action=RESTORE_OPTIONAL;;
         *) action=RESTORE_REQUIRED;;
     esac
@@ -121,12 +129,16 @@ apex_worker_install_self()
 
 apex_worker_launch()
 {
-    local mode="$1" self="$2"
+    local mode="$1" self="$2" phase
     apex_worker_require_scope || return 1
     apex_data_private "$APEX_COORD_DIR" || { echo 'FAIL: no APEX transaction' >&2; return 1; }
-    if apex_worker_lock_alive; then echo 'FAIL: worker already running' >&2; return 1; fi
-    apex_worker_install_self "$self" || return 1
-    setsid sh "$APEX_WORKER" _supervise "$mode" </dev/null >>"$APEX_COORD_DIR/worker.log" 2>&1 &
+    APEX_LOCK_TRIES=1 apex_worker_lock || { echo 'FAIL: worker already running' >&2; return 1; }
+    # Under the lock: a NEW (unstarted) transaction belongs to discard, not
+    # recovery, and the self-copy cannot race another worker.
+    phase="$(apex_coord_state)" && [ "$phase" != NEW ] && apex_worker_install_self "$self" ||
+        { apex_worker_unlock; echo 'FAIL: transaction not recoverable from here' >&2; return 1; }
+    APEX_LOCK_INHERITED=1 setsid sh "$APEX_WORKER" _supervise "$mode" </dev/null >>"$APEX_COORD_DIR/worker.log" 2>&1 &
+    apex_worker_unlock
     apex_worker_emit APEX_LAUNCHED "$mode"
 }
 
@@ -151,8 +163,7 @@ apex_worker_supervise()
     fi
     case "$mode" in
         activate|recover|restore)
-            setsid sh "$APEX_WORKER" _watchdog "$me" "$(apex_worker_starttime "$me")" \
-                9>&- </dev/null >>"$APEX_COORD_DIR/worker.log" 2>&1 &;;
+            setsid sh "$APEX_WORKER" _watchdog 9>&- </dev/null >>"$APEX_COORD_DIR/worker.log" 2>&1 &;;
         watchdog-recover) ;;
         *) return 2;;
     esac
@@ -171,13 +182,14 @@ apex_worker_supervise()
 
 # Independent of the app and the supervisor; never holds fd 9 itself until it
 # takes over. If the lock is free while the journal is mid-transaction, the
-# supervisor and all of its children are gone: run one journal-driven
-# recovery under the lock and exit. A supervisor that keeps the framework
-# stopped past the deadline is signalled once, by exact PID and start time.
+# supervisor and every child holding the lock are gone: run one
+# journal-driven recovery under the lock and exit. A supervisor that keeps
+# the framework stopped past the deadline is only recorded, never signalled:
+# a shell cannot signal a PID without a reuse race, and every platform step
+# has its own timeout. A reboot clears binds safely while the cache rule holds.
 apex_worker_watchdog()
 {
-    local holder="$1" holder_start="$2" phase stopped_since="" now signalled=0 rc
-    local deadline="${APEX_STOP_DEADLINE:-900}"
+    local phase stopped_since="" now noted=0 rc deadline="${APEX_STOP_DEADLINE:-900}"
     while :; do
         apex_sleep "${APEX_WATCH_INTERVAL:-5}"
         phase="$(apex_coord_state)" || return 1
@@ -186,11 +198,9 @@ apex_worker_watchdog()
             if [ "$(getprop init.svc.zygote)" = stopped ]; then
                 now="$(date +%s)"
                 [ -n "$stopped_since" ] || stopped_since="$now"
-                if [ "$signalled" = 0 ] && [ $((now - stopped_since)) -gt "$deadline" ] &&
-                    [ -n "$holder_start" ] && [ "$(apex_worker_starttime "$holder")" = "$holder_start" ]; then
+                if [ "$noted" = 0 ] && [ $((now - stopped_since)) -gt "$deadline" ]; then
                     printf 'WATCHDOG_DEADLINE %s\n' "$phase" >> "$APEX_COORD_DIR/events"
-                    kill -TERM "$holder" 2>/dev/null
-                    signalled=1
+                    noted=1
                 fi
             else
                 stopped_since=""
@@ -213,7 +223,7 @@ apex_worker_activate()
     apex_worker_require_scope || return 1
     apex_worker_lock || { echo 'FAIL: worker lock held' >&2; return 1; }
     if apex_worker_stage "$@"; then
-        setsid sh "$APEX_WORKER" _supervise activate 9>&- </dev/null >>"$APEX_COORD_DIR/worker.log" 2>&1 &
+        APEX_LOCK_INHERITED=1 setsid sh "$APEX_WORKER" _supervise activate </dev/null >>"$APEX_COORD_DIR/worker.log" 2>&1 &
         apex_worker_unlock
         apex_worker_emit APEX_LAUNCHED activate
         echo "Supervisor started. Watch: sh $APEX_WORKER status ; log: $APEX_COORD_DIR/worker.log" >&2
@@ -267,6 +277,11 @@ apex_worker_stage()
     umask 077
     mkdir "$APEX_COORD_DIR" || return 1
     APEX_STAGED="$APEX_COORD_DIR"
+    # Checked after creating the directory; the legacy backend checks this
+    # directory after taking its lock, so at least one side sees the other.
+    if [ -e "${APEX_LEGACY_LOCK:-/data/local/tmp/degoogle.lockdir}" ]; then
+        echo 'FAIL: a legacy DeGoogle operation is in progress' >&2; return 1
+    fi
     chmod 0700 "$APEX_COORD_DIR" && mkdir "$APEX_COORD_DIR/bin" || return 1
     for name in apex-fscrypt-policy apex-rename-noreplace apex-remount-ro; do
         cp "$helpers/$name" "$APEX_COORD_DIR/bin/$name" && chmod 0700 "$APEX_COORD_DIR/bin/$name" || return 1
@@ -400,7 +415,7 @@ apex_worker_main()
             apex_worker_activate "$3" "$4" "$5" "$self";;
         discard-unstarted) apex_worker_discard_unstarted;;
         _supervise) apex_worker_supervise "$2";;
-        _watchdog) apex_worker_watchdog "$2" "${3:-}";;
+        _watchdog) apex_worker_watchdog;;
         _init-bind) apex_platform_entered_ok && apex_platform_load && apex_platform_bind_here;;
         _init-undo) apex_platform_load && apex_platform_undo_here init;;
         _ns-undo) apex_platform_load && apex_platform_undo_here other;;

@@ -375,8 +375,8 @@
     <string name="apex_card_interrupted_desc">A Google Play services APEX transaction was interrupted. Your original data is kept aside on this device. Restore it to return Google services to their original state.</string>
     <string name="apex_card_running_title">Root worker running</string>
     <string name="apex_card_running_desc">The restore worker is still running. Android may restart its interface while it works. Check again in a moment.</string>
-    <string name="apex_card_blocked_title">APEX state unreadable</string>
-    <string name="apex_card_blocked_desc">The transaction state could not be read safely. No action is offered. Keep root available and collect the worker log for review.</string>
+    <string name="apex_card_blocked_title">APEX transaction needs review</string>
+    <string name="apex_card_blocked_desc">No action is offered for this transaction state. Legacy actions stay disabled. Keep root available and collect the worker log for review.</string>
     <string name="apex_card_reboot_detected">A full reboot happened during the transaction. The temporary mount is gone; restoration continues from the saved journal now that root is available again.</string>
     <string name="apex_card_native_libs">Known limitation: microG native libraries cannot load in this mode, so features that depend on them are unavailable.</string>
     <string name="apex_card_last_blocked">The last attempt stopped at a safety check. Nothing was deleted; you can retry, and the worker revalidates every step.</string>

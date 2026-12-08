@@ -218,6 +218,16 @@ printf 'schema=1\nstate=PRESERVED\nsource=x\nvault=y\nidentity=z\n' > "$APEX_COO
 grep -qx quarantine_stock.2.ce "$log"
 rmdir "$live/ce"; : > "$log"; apex_coord_quarantine_class ce stock "$APEX_CE_VAULT"
 grep -qx quarantine_stock.ce "$log"
+# A quarantine rename interrupted before PRESERVED (and a live directory
+# recreated after reboot) is settled from the slot inode, then the new
+# replacement goes to the next slot.
+fixture slot_settle
+mkdir -p "$live/ce" "$APEX_CE_VAULT/com.google.android.gms.stock"
+sid="$(apex_data_identity "$APEX_CE_VAULT/com.google.android.gms.stock")"
+printf 'schema=1\nstate=MOVE_INTENT\nsource=%s\nvault=%s\nidentity=%s\n' "$live/ce" "$APEX_CE_VAULT/com.google.android.gms.stock" "$sid" > "$APEX_COORD_DIR/ce.com.google.android.gms.stock"
+apex_coord_quarantine_class ce stock "$APEX_CE_VAULT"
+[ "$(sed -n 's/^state=//p' "$APEX_COORD_DIR/ce.com.google.android.gms.stock")" = PRESERVED ]
+grep -qx quarantine_stock.1.ce "$log"
 APEX_CE_VAULT=mock; APEX_DE_VAULT=mock
 
 fixture illegal

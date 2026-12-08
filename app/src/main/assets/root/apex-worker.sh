@@ -1044,6 +1044,18 @@ apex_ns_undo_one()
     [ "$now" = "$stock" ]
 }
 
+# True for an existing task that is not a zombie (Z) or dead (X/x).
+apex_ns_task_live()
+{
+    local line rest state
+    [ -d "$1" ] || return 1
+    line="$(cat "$1/stat" 2>/dev/null)" || return 1
+    rest="${line##*) }"
+    [ "$rest" != "$line" ] || return 0
+    state="${rest%% *}"
+    case "$state" in Z|X|x) return 1;; *) return 0;; esac
+}
+
 # Every reachable mount namespace once, as "<mnt:[id]> <nsenter path>":
 # task namespaces (all threads) and namespaces pinned only by an open
 # descriptor in any thread's descriptor table. A task that still exists but
@@ -1056,8 +1068,9 @@ apex_ns_inventory()
         [ -d "$p" ] || continue
         for t in "$p"/task/[0-9]*; do
             if ! ns="$(readlink "$t/ns/mnt" 2>/dev/null)"; then
-                [ ! -d "$t" ] || return 1
-                continue
+                # Gone, or a zombie whose namespaces were already released.
+                apex_ns_task_live "$t" || continue
+                return 1
             fi
             case "$ns" in mnt:\[[0-9]*\]) ;; *) return 1;; esac
             case "$seen" in *" $ns "*) ;; *)
@@ -1065,6 +1078,11 @@ apex_ns_inventory()
                 out="$out$ns $t/ns/mnt
 ";;
             esac
+        done
+        for t in "$p"/task/[0-9]*; do
+            # A live thread whose descriptor table cannot be listed could hide
+            # a pinned namespace.
+            if ! ls "$t/fd" >/dev/null 2>&1 && apex_ns_task_live "$t"; then return 1; fi
         done
         for fd in "$p"/fd/* "$p"/task/[0-9]*/fd/*; do
             ns="$(readlink "$fd" 2>/dev/null)" || continue
@@ -1250,6 +1268,23 @@ apex_coord_settle()
     done
 }
 
+# A quarantine rename interrupted before PRESERVED was recorded is settled
+# by the replacement inode alone: if the slot holds it, the move happened,
+# whatever Android recreated at the live path afterwards.
+apex_coord_settle_slot()
+{
+    local rec="$1" src="$2" dst="$3" identity
+    apex_data_absent "$rec" && return 0
+    [ -f "$rec" ] && [ ! -L "$rec" ] || return 1
+    [ "$(sed -n 's/^state=//p' "$rec")" = MOVE_INTENT ] || return 0
+    identity="$(sed -n 's/^identity=//p' "$rec")"
+    [ -n "$identity" ] || return 1
+    [ "$(cat "$rec")" = "$(printf 'schema=1\nstate=MOVE_INTENT\nsource=%s\nvault=%s\nidentity=%s\n' "$src" "$dst" "$identity")" ] || return 1
+    if [ "$(apex_data_identity "$dst" 2>/dev/null)" = "$identity" ]; then
+        apex_data_record "$rec" PRESERVED "$src" "$dst" "$identity"
+    fi
+}
+
 # Quarantine one class. A slot already holding an earlier replacement is
 # never reused: a later replacement (recreated after a reboot) goes to the
 # next free numbered slot.
@@ -1259,6 +1294,7 @@ apex_coord_quarantine_class()
     src="$(apex_data_plan_path "$cls" 0 com.google.android.gms)" || return 1
     while :; do
         rec="$APEX_COORD_DIR/$cls.com.google.android.gms.$s"
+        apex_coord_settle_slot "$rec" "$src" "$vault/com.google.android.gms.$s" || return 1
         if [ -f "$rec" ] && [ "$(sed -n 's/^state=//p' "$rec")" = PRESERVED ] && ! apex_data_absent "$src"; then
             i=$((i+1)); [ "$i" -le 9 ] || return 1
             s="$slot.$i"; continue
@@ -1761,8 +1797,8 @@ apex_platform_bind()
 # first prove no bind survives anywhere.
 apex_platform_start_stock()
 {
-    if apex_platform_stopped; then
-        apex_platform_all_clear || return 1
+    if [ "$(getprop init.svc.zygote)" != running ]; then
+        apex_platform_stopped && apex_platform_all_clear || return 1
     fi
     apex_platform_start
 }
@@ -1875,9 +1911,21 @@ apex_platform_accounts()
 {
     local f="$APEX_COORD_DIR/.accounts" list n
     if ! timeout 30 dumpsys account > "$f" 2>/dev/null; then rm -f "$f"; return 1; fi
-    [ "$(grep -c '^User UserInfo{' "$f")" = 1 ] && grep -q '^User UserInfo{0:' "$f" &&
-        grep -Eq '^[[:space:]]+Accounts: [0-9]+$' "$f" || { rm -f "$f"; return 1; }
-    list="$(grep -o 'Account {name=[^}]*, type=com[.]google}' "$f" | LC_ALL=C sort -u)"
+    # dumpsys reports a service timeout in its output and still exits 0.
+    if grep -Eq 'DUMP TIMEOUT|Can.t find service' "$f"; then rm -f "$f"; return 1; fi
+    [ "$(grep -c '^User UserInfo{' "$f")" = 1 ] && grep -q '^User UserInfo{0:' "$f" || { rm -f "$f"; return 1; }
+    # Exactly the declared number of account rows must follow the owner's
+    # "Accounts: N" header; a truncated dump fails instead of matching.
+    list="$(awk '
+        /^User UserInfo\{0:/ { user=1; next }
+        user && !seen && /^[[:space:]]+Accounts: [0-9]+$/ { want=$2+0; seen=1; if (want==0) done=1; next }
+        seen && !done {
+            if ($0 !~ /^[[:space:]]+Account \{name=.*, type=[^}]*\}$/) { bad=1; exit }
+            n++; if ($0 ~ /, type=com[.]google\}$/) { sub(/^[[:space:]]+/, ""); print }
+            if (n==want) done=1
+        }
+        END { exit !(seen && done && !bad) }' "$f")" || { rm -f "$f"; return 1; }
+    list="$(printf '%s\n' "$list" | sed '/^$/d' | LC_ALL=C sort -u)"
     rm -f "$f"
     if [ -z "$list" ]; then n=0; else n="$(printf '%s\n' "$list" | wc -l | tr -d ' ')"; fi
     printf '%s:%s\n' "$n" "$(printf '%s\n' "$list" | sha256sum | cut -d' ' -f1)"
@@ -2074,8 +2122,15 @@ APEX_LOCK_FILE="${APEX_LOCK_FILE:-/data/adb/degoogle-apex.lock}"
 apex_worker_lock()
 {
     local n=0 me="${APEX_SELF_PID:-$$}"
-    (umask 077; : >> "$APEX_LOCK_FILE") || return 1
-    exec 9>>"$APEX_LOCK_FILE" || return 1
+    if [ "${APEX_LOCK_INHERITED:-0}" = 1 ]; then
+        # The launcher passed its held lock on fd 9 (same open file
+        # description), so there is no unlocked gap between them.
+        unset APEX_LOCK_INHERITED
+        flock -n 9 || return 1
+    else
+        (umask 077; : >> "$APEX_LOCK_FILE") || return 1
+        exec 9>>"$APEX_LOCK_FILE" || return 1
+    fi
     until flock -n 9; do
         n=$((n+1))
         if [ "$n" -ge "${APEX_LOCK_TRIES:-10}" ]; then exec 9>&-; return 1; fi
@@ -2129,7 +2184,8 @@ apex_worker_status()
     apex_coord_boot_changed && changed=1
     [ -f "$APEX_COORD_DIR/result" ] && result="$(head -n 1 "$APEX_COORD_DIR/result")"
     case "$phase" in
-        NEW|ABORTED|RESTORED) action=NONE;;
+        ABORTED|RESTORED) action=NONE;;
+        NEW) action=BLOCKED;;
         ACTIVE) action=RESTORE_OPTIONAL;;
         *) action=RESTORE_REQUIRED;;
     esac
@@ -2165,12 +2221,16 @@ apex_worker_install_self()
 
 apex_worker_launch()
 {
-    local mode="$1" self="$2"
+    local mode="$1" self="$2" phase
     apex_worker_require_scope || return 1
     apex_data_private "$APEX_COORD_DIR" || { echo 'FAIL: no APEX transaction' >&2; return 1; }
-    if apex_worker_lock_alive; then echo 'FAIL: worker already running' >&2; return 1; fi
-    apex_worker_install_self "$self" || return 1
-    setsid sh "$APEX_WORKER" _supervise "$mode" </dev/null >>"$APEX_COORD_DIR/worker.log" 2>&1 &
+    APEX_LOCK_TRIES=1 apex_worker_lock || { echo 'FAIL: worker already running' >&2; return 1; }
+    # Under the lock: a NEW (unstarted) transaction belongs to discard, not
+    # recovery, and the self-copy cannot race another worker.
+    phase="$(apex_coord_state)" && [ "$phase" != NEW ] && apex_worker_install_self "$self" ||
+        { apex_worker_unlock; echo 'FAIL: transaction not recoverable from here' >&2; return 1; }
+    APEX_LOCK_INHERITED=1 setsid sh "$APEX_WORKER" _supervise "$mode" </dev/null >>"$APEX_COORD_DIR/worker.log" 2>&1 &
+    apex_worker_unlock
     apex_worker_emit APEX_LAUNCHED "$mode"
 }
 
@@ -2195,8 +2255,7 @@ apex_worker_supervise()
     fi
     case "$mode" in
         activate|recover|restore)
-            setsid sh "$APEX_WORKER" _watchdog "$me" "$(apex_worker_starttime "$me")" \
-                9>&- </dev/null >>"$APEX_COORD_DIR/worker.log" 2>&1 &;;
+            setsid sh "$APEX_WORKER" _watchdog 9>&- </dev/null >>"$APEX_COORD_DIR/worker.log" 2>&1 &;;
         watchdog-recover) ;;
         *) return 2;;
     esac
@@ -2215,13 +2274,14 @@ apex_worker_supervise()
 
 # Independent of the app and the supervisor; never holds fd 9 itself until it
 # takes over. If the lock is free while the journal is mid-transaction, the
-# supervisor and all of its children are gone: run one journal-driven
-# recovery under the lock and exit. A supervisor that keeps the framework
-# stopped past the deadline is signalled once, by exact PID and start time.
+# supervisor and every child holding the lock are gone: run one
+# journal-driven recovery under the lock and exit. A supervisor that keeps
+# the framework stopped past the deadline is only recorded, never signalled:
+# a shell cannot signal a PID without a reuse race, and every platform step
+# has its own timeout. A reboot clears binds safely while the cache rule holds.
 apex_worker_watchdog()
 {
-    local holder="$1" holder_start="$2" phase stopped_since="" now signalled=0 rc
-    local deadline="${APEX_STOP_DEADLINE:-900}"
+    local phase stopped_since="" now noted=0 rc deadline="${APEX_STOP_DEADLINE:-900}"
     while :; do
         apex_sleep "${APEX_WATCH_INTERVAL:-5}"
         phase="$(apex_coord_state)" || return 1
@@ -2230,11 +2290,9 @@ apex_worker_watchdog()
             if [ "$(getprop init.svc.zygote)" = stopped ]; then
                 now="$(date +%s)"
                 [ -n "$stopped_since" ] || stopped_since="$now"
-                if [ "$signalled" = 0 ] && [ $((now - stopped_since)) -gt "$deadline" ] &&
-                    [ -n "$holder_start" ] && [ "$(apex_worker_starttime "$holder")" = "$holder_start" ]; then
+                if [ "$noted" = 0 ] && [ $((now - stopped_since)) -gt "$deadline" ]; then
                     printf 'WATCHDOG_DEADLINE %s\n' "$phase" >> "$APEX_COORD_DIR/events"
-                    kill -TERM "$holder" 2>/dev/null
-                    signalled=1
+                    noted=1
                 fi
             else
                 stopped_since=""
@@ -2257,7 +2315,7 @@ apex_worker_activate()
     apex_worker_require_scope || return 1
     apex_worker_lock || { echo 'FAIL: worker lock held' >&2; return 1; }
     if apex_worker_stage "$@"; then
-        setsid sh "$APEX_WORKER" _supervise activate 9>&- </dev/null >>"$APEX_COORD_DIR/worker.log" 2>&1 &
+        APEX_LOCK_INHERITED=1 setsid sh "$APEX_WORKER" _supervise activate </dev/null >>"$APEX_COORD_DIR/worker.log" 2>&1 &
         apex_worker_unlock
         apex_worker_emit APEX_LAUNCHED activate
         echo "Supervisor started. Watch: sh $APEX_WORKER status ; log: $APEX_COORD_DIR/worker.log" >&2
@@ -2311,6 +2369,11 @@ apex_worker_stage()
     umask 077
     mkdir "$APEX_COORD_DIR" || return 1
     APEX_STAGED="$APEX_COORD_DIR"
+    # Checked after creating the directory; the legacy backend checks this
+    # directory after taking its lock, so at least one side sees the other.
+    if [ -e "${APEX_LEGACY_LOCK:-/data/local/tmp/degoogle.lockdir}" ]; then
+        echo 'FAIL: a legacy DeGoogle operation is in progress' >&2; return 1
+    fi
     chmod 0700 "$APEX_COORD_DIR" && mkdir "$APEX_COORD_DIR/bin" || return 1
     for name in apex-fscrypt-policy apex-rename-noreplace apex-remount-ro; do
         cp "$helpers/$name" "$APEX_COORD_DIR/bin/$name" && chmod 0700 "$APEX_COORD_DIR/bin/$name" || return 1
@@ -2444,7 +2507,7 @@ apex_worker_main()
             apex_worker_activate "$3" "$4" "$5" "$self";;
         discard-unstarted) apex_worker_discard_unstarted;;
         _supervise) apex_worker_supervise "$2";;
-        _watchdog) apex_worker_watchdog "$2" "${3:-}";;
+        _watchdog) apex_worker_watchdog;;
         _init-bind) apex_platform_entered_ok && apex_platform_load && apex_platform_bind_here;;
         _init-undo) apex_platform_load && apex_platform_undo_here init;;
         _ns-undo) apex_platform_load && apex_platform_undo_here other;;

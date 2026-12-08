@@ -68,6 +68,18 @@ apex_ns_undo_one()
     [ "$now" = "$stock" ]
 }
 
+# True for an existing task that is not a zombie (Z) or dead (X/x).
+apex_ns_task_live()
+{
+    local line rest state
+    [ -d "$1" ] || return 1
+    line="$(cat "$1/stat" 2>/dev/null)" || return 1
+    rest="${line##*) }"
+    [ "$rest" != "$line" ] || return 0
+    state="${rest%% *}"
+    case "$state" in Z|X|x) return 1;; *) return 0;; esac
+}
+
 # Every reachable mount namespace once, as "<mnt:[id]> <nsenter path>":
 # task namespaces (all threads) and namespaces pinned only by an open
 # descriptor in any thread's descriptor table. A task that still exists but
@@ -80,8 +92,9 @@ apex_ns_inventory()
         [ -d "$p" ] || continue
         for t in "$p"/task/[0-9]*; do
             if ! ns="$(readlink "$t/ns/mnt" 2>/dev/null)"; then
-                [ ! -d "$t" ] || return 1
-                continue
+                # Gone, or a zombie whose namespaces were already released.
+                apex_ns_task_live "$t" || continue
+                return 1
             fi
             case "$ns" in mnt:\[[0-9]*\]) ;; *) return 1;; esac
             case "$seen" in *" $ns "*) ;; *)
@@ -89,6 +102,11 @@ apex_ns_inventory()
                 out="$out$ns $t/ns/mnt
 ";;
             esac
+        done
+        for t in "$p"/task/[0-9]*; do
+            # A live thread whose descriptor table cannot be listed could hide
+            # a pinned namespace.
+            if ! ls "$t/fd" >/dev/null 2>&1 && apex_ns_task_live "$t"; then return 1; fi
         done
         for fd in "$p"/fd/* "$p"/task/[0-9]*/fd/*; do
             ns="$(readlink "$fd" 2>/dev/null)" || continue

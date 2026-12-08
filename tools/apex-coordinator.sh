@@ -161,6 +161,23 @@ apex_coord_settle()
     done
 }
 
+# A quarantine rename interrupted before PRESERVED was recorded is settled
+# by the replacement inode alone: if the slot holds it, the move happened,
+# whatever Android recreated at the live path afterwards.
+apex_coord_settle_slot()
+{
+    local rec="$1" src="$2" dst="$3" identity
+    apex_data_absent "$rec" && return 0
+    [ -f "$rec" ] && [ ! -L "$rec" ] || return 1
+    [ "$(sed -n 's/^state=//p' "$rec")" = MOVE_INTENT ] || return 0
+    identity="$(sed -n 's/^identity=//p' "$rec")"
+    [ -n "$identity" ] || return 1
+    [ "$(cat "$rec")" = "$(printf 'schema=1\nstate=MOVE_INTENT\nsource=%s\nvault=%s\nidentity=%s\n' "$src" "$dst" "$identity")" ] || return 1
+    if [ "$(apex_data_identity "$dst" 2>/dev/null)" = "$identity" ]; then
+        apex_data_record "$rec" PRESERVED "$src" "$dst" "$identity"
+    fi
+}
+
 # Quarantine one class. A slot already holding an earlier replacement is
 # never reused: a later replacement (recreated after a reboot) goes to the
 # next free numbered slot.
@@ -170,6 +187,7 @@ apex_coord_quarantine_class()
     src="$(apex_data_plan_path "$cls" 0 com.google.android.gms)" || return 1
     while :; do
         rec="$APEX_COORD_DIR/$cls.com.google.android.gms.$s"
+        apex_coord_settle_slot "$rec" "$src" "$vault/com.google.android.gms.$s" || return 1
         if [ -f "$rec" ] && [ "$(sed -n 's/^state=//p' "$rec")" = PRESERVED ] && ! apex_data_absent "$src"; then
             i=$((i+1)); [ "$i" -le 9 ] || return 1
             s="$slot.$i"; continue

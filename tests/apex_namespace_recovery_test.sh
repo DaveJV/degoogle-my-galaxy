@@ -51,6 +51,12 @@ reject apex_ns_inventory
 # A thread-private descriptor table pinning a namespace is found.
 sed -i '$d' "$P/3/mountinfo"; mk 2/task/3/fd/7 'mnt:[11]'
 apex_ns_inventory | grep -qx "mnt:\[11\] $P/2/task/3/fd/7"
-# A present task whose namespace link cannot be read fails the inventory.
-rm "$P/2/task/3/ns/mnt"; reject apex_ns_inventory
+# A present task whose namespace link cannot be read fails the inventory,
+# unless it is a zombie that already released its namespaces.
+rm "$P/2/task/3/ns/mnt"; printf '3 (worker) S 1 0\n' > "$P/2/task/3/stat"; reject apex_ns_inventory
+printf '3 (worker) Z 1 0\n' > "$P/2/task/3/stat"; apex_ns_inventory >/dev/null
+# A live thread whose descriptor table cannot be listed fails too.
+mk 2/task/3/ns/mnt 'mnt:[2]'; printf '3 (worker) S 1 0\n' > "$P/2/task/3/stat"
+mv "$P/2/task/3/fd" "$P/2/task/3/fd.hidden"; reject apex_ns_inventory
+printf '3 (worker) Z 1 0\n' > "$P/2/task/3/stat"; apex_ns_inventory >/dev/null
 echo 'Namespace inventory: task, thread and descriptor-pinned namespaces; thread descriptor pins and orphan nsfs pin refused; unreadable task fails'

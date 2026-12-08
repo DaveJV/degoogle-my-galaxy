@@ -171,6 +171,8 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
                 _ui.update { it.copy(refreshing = false) }
                 return@launchGuarded
             }
+            // Read-only; reported even if the legacy backend or probe fails.
+            refreshApexStatus()
             val backend = backend ?: run {
                 failPendingChecks()
                 _ui.update {
@@ -180,12 +182,6 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
                     )
                 }
                 return@launchGuarded
-            }
-
-            // Read-only; reported even if the legacy probe fails afterwards.
-            val apexStatus = apexWorker?.status()
-            _ui.update {
-                it.copy(apex = apexStatus ?: ApexTransactionStatus.UNAVAILABLE)
             }
 
             val probe = backend.probe()
@@ -511,6 +507,7 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
             return
         }
         launchGuarded {
+            if (!legacyAllowedNow()) return@launchGuarded
             clearOperationError()
             activeOperationId = UUID.randomUUID().toString()
             transactionJournal.update(
@@ -589,6 +586,7 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
         if (_ui.value.facts.operationMode == OperationMode.PURE) return
         val m = microg ?: return
         launchGuarded {
+            if (!legacyAllowedNow()) return@launchGuarded
             clearOperationError()
             _ui.update {
                 it.copy(
@@ -643,6 +641,7 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
         if (isPureModeActive()) return
         val m = microg ?: return
         launchGuarded {
+            if (!legacyAllowedNow()) return@launchGuarded
             clearOperationError()
             _ui.update {
                 it.copy(
@@ -677,6 +676,7 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
         if (isPureModeActive()) return
         val m = microg ?: return
         launchGuarded {
+            if (!legacyAllowedNow()) return@launchGuarded
             clearOperationError()
             _ui.update {
                 it.copy(
@@ -713,6 +713,7 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
         if (!_ui.value.resultCurrent || _ui.value.refreshing || _ui.value.facts.hasApexEvidence) return
         val b = backend ?: return
         launchGuarded {
+            if (!legacyAllowedNow()) return@launchGuarded
             clearOperationError()
             _ui.update {
                 it.copy(
@@ -746,6 +747,7 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
         if (!_ui.value.resultCurrent || _ui.value.refreshing) return
         val bm = backupManager ?: return
         launchGuarded {
+            if (!legacyAllowedNow()) return@launchGuarded
             clearOperationError()
             _ui.update {
                 it.copy(
@@ -811,6 +813,7 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
         if (!_ui.value.resultCurrent || _ui.value.refreshing) return
         val m = microg ?: return
         launchGuarded {
+            if (!legacyAllowedNow()) return@launchGuarded
             clearOperationError()
             _ui.update {
                 it.copy(
@@ -882,6 +885,15 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
     /** Legacy mask/rollback mutations never run beside an APEX transaction. */
     private fun legacyBlocked(): Boolean = _ui.value.apex.supersedesLegacyActions
 
+    private suspend fun refreshApexStatus(): ApexTransactionStatus {
+        val status = apexWorker?.status() ?: ApexTransactionStatus.UNAVAILABLE
+        _ui.update { it.copy(apex = status) }
+        return status
+    }
+
+    /** Fresh worker status immediately before a legacy mutation; never cached. */
+    private suspend fun legacyAllowedNow(): Boolean = !refreshApexStatus().supersedesLegacyActions
+
     private fun isPureModeActive(): Boolean {
         val current = _ui.value
         return !current.facts.stockRestoreConfirmed && (
@@ -902,6 +914,7 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
         ) return
         val m = microg ?: return
         launchGuarded {
+            if (!legacyAllowedNow()) return@launchGuarded
             clearOperationError()
             _ui.update {
                 it.copy(
@@ -935,6 +948,7 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
         if (!_ui.value.resultCurrent || _ui.value.refreshing) return
         val r = reboot ?: return
         launchGuarded {
+            if (!legacyAllowedNow()) return@launchGuarded
             clearOperationError()
             val stateBeforeReboot = _ui.value.state
             val reindexPendingBeforeReboot = _ui.value.facts.stockReindexPending
