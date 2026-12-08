@@ -1,5 +1,6 @@
 package dev.degoogle.app.ui
 
+import dev.degoogle.app.domain.ApexTransactionStatus
 import dev.degoogle.app.domain.DeviceState
 import dev.degoogle.app.domain.CompatibilityDecision
 import dev.degoogle.app.domain.SystemFacts
@@ -80,6 +81,8 @@ data class UiState(
     val selectedMode: OperationMode? = null,
     val modeDialogVisible: Boolean = false,
     val fallbackRebootOptIn: Boolean = false,
+    /** Android 17 GMS APEX transaction reported by the root worker. */
+    val apex: ApexTransactionStatus = ApexTransactionStatus.NONE,
 ) {
     companion object {
         val INITIAL = UiState()

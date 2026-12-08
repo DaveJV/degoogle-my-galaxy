@@ -81,8 +81,27 @@ android {
         into(layout.projectDirectory.dir("src/main/assets/root"))
     }
 
+    // Assembled APEX worker: same bytes as tools/apex-worker-assemble.sh.
+    val apexWorkerPartsFile = rootProject.file("tools/apex-worker.parts")
+    val apexWorkerPartNames = apexWorkerPartsFile.readLines().map { it.trim() }.filter { it.isNotEmpty() }
+    val assembleApexWorker = tasks.register("assembleApexWorker") {
+        val out = layout.projectDirectory.file("src/main/assets/root/apex-worker.sh").asFile
+        inputs.files(apexWorkerPartsFile, apexWorkerPartNames.map { rootProject.file(it) })
+        outputs.file(out)
+        doLast {
+            val text = buildString {
+                append("#!/system/bin/sh\n# Generated from tools/apex-worker.parts. Do not edit.\n")
+                apexWorkerPartNames.forEach { name ->
+                    append("\n# ---- ").append(name).append("\n")
+                    append(rootProject.file(name).readText().replace("\r", ""))
+                }
+            }
+            out.writeBytes(text.toByteArray(Charsets.UTF_8))
+        }
+    }
+
     tasks.named("preBuild") {
-        dependsOn(copyRootScript)
+        dependsOn(copyRootScript, assembleApexWorker)
     }
 
     packaging {

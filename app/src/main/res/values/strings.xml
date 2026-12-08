@@ -369,4 +369,21 @@
     <string name="backup_dialog_delete_title">Permanently delete backup?</string>
     <string name="backup_dialog_delete_desc">Files in /data/local/tmp/microg-backup will be deleted. This action cannot be undone.</string>
     <string name="backup_dialog_delete_btn">Delete</string>
+    <string name="apex_card_active_title">microG active in the GMS APEX (experimental)</string>
+    <string name="apex_card_active_desc">microG replaces Google Play services through a temporary mount. Your original Google Play services data is kept aside on this device. You can return to stock Google services at any time.</string>
+    <string name="apex_card_interrupted_title">Stock restore required</string>
+    <string name="apex_card_interrupted_desc">A Google Play services APEX transaction was interrupted. Your original data is kept aside on this device. Restore it to return Google services to their original state.</string>
+    <string name="apex_card_running_title">Root worker running</string>
+    <string name="apex_card_running_desc">The restore worker is still running. Android may restart its interface while it works. Check again in a moment.</string>
+    <string name="apex_card_blocked_title">APEX state unreadable</string>
+    <string name="apex_card_blocked_desc">The transaction state could not be read safely. No action is offered. Keep root available and collect the worker log for review.</string>
+    <string name="apex_card_reboot_detected">A full reboot happened during the transaction. The temporary mount is gone; restoration continues from the saved journal now that root is available again.</string>
+    <string name="apex_card_native_libs">Known limitation: microG native libraries cannot load in this mode, so features that depend on them are unavailable.</string>
+    <string name="apex_card_last_blocked">The last attempt stopped at a safety check. Nothing was deleted; you can retry, and the worker revalidates every step.</string>
+    <string name="apex_card_scope_unsupported">This firmware does not match the validated build. Restoration is not offered.</string>
+    <string name="apex_slide_restore">Slide to restore Google Play services</string>
+    <string name="apex_refresh_status">Check again</string>
+    <string name="apex_restore_starting">Starting the APEX restore worker…</string>
+    <string name="apex_restore_launched">Restore worker started. Android will restart its interface; reopen this app afterwards to see the result.</string>
+    <string name="apex_restore_failed">The APEX restore worker could not be started.</string>
 </resources>

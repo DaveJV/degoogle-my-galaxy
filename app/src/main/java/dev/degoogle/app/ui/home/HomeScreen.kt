@@ -39,6 +39,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.degoogle.app.R
+import dev.degoogle.app.domain.ApexAction
 import dev.degoogle.app.domain.DeviceState
 import dev.degoogle.app.domain.OperationMode
 import dev.degoogle.app.domain.SystemFacts
@@ -155,40 +156,45 @@ fun HomeScreen(
             }
         }
 
-        if (ui.recoveryRequired) {
-            InfoCard(stringResource(R.string.error_title)) {
-                Text(
-                    text = ui.recoveryMessage ?: stringResource(R.string.home_recovery_required),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.error,
-                )
-                if (!ui.recoveryDetail.isNullOrBlank()) {
-                    Spacer(Modifier.height(8.dp))
-                    TechnicalBlock(text = ui.recoveryDetail)
+        if (ui.apex.supersedesLegacyActions) {
+            // Legacy mask and rollback actions do not apply to an APEX transaction.
+            ApexTransactionContent(ui, vm)
+        } else {
+            if (ui.recoveryRequired) {
+                InfoCard(stringResource(R.string.error_title)) {
+                    Text(
+                        text = ui.recoveryMessage ?: stringResource(R.string.home_recovery_required),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    if (!ui.recoveryDetail.isNullOrBlank()) {
+                        Spacer(Modifier.height(8.dp))
+                        TechnicalBlock(text = ui.recoveryDetail)
+                    }
+                    SlideToExecute(
+                        label = stringResource(R.string.slide_restore_stock),
+                        enabled = !ui.operationInProgress,
+                        onExecute = { vm.restoreGoogle() },
+                    )
                 }
-                SlideToExecute(
-                    label = stringResource(R.string.slide_restore_stock),
-                    enabled = !ui.operationInProgress,
-                    onExecute = { vm.restoreGoogle() },
-                )
             }
-        }
 
-        when (ui.state) {
-            DeviceState.NO_ROOT -> NoRootCard()
-            DeviceState.UNSUPPORTED -> UnsupportedCard(ui)
-            DeviceState.STOCK -> StockContent(ui, vm, onNavigate, { vm.degoogle() })
-            DeviceState.PREPARED -> PreparedContent(ui, vm, onNavigate)
-            DeviceState.DEGOOGLE_PREPARED -> PurePreparedContent(ui, vm)
-            DeviceState.DEGOOGLE_ACTIVE -> PureActiveContent(ui, vm)
-            DeviceState.MICROG_BOOTED -> BootedContent(ui, vm)
-            DeviceState.MICROG_NEEDS_SETUP, DeviceState.MICROG_ACTIVE,
-            DeviceState.MICROG_ACTIVE_BACKED_UP -> ActiveContent(
-                ui, { vm.restoreGoogle() },
-            )
-            DeviceState.RESTORE_PREPARED -> RestorePreparedContent(ui, vm)
-            DeviceState.ERROR -> ErrorContent(ui, vm, onNavigate)
-            DeviceState.PREPARING -> Unit
+            when (ui.state) {
+                DeviceState.NO_ROOT -> NoRootCard()
+                DeviceState.UNSUPPORTED -> UnsupportedCard(ui)
+                DeviceState.STOCK -> StockContent(ui, vm, onNavigate, { vm.degoogle() })
+                DeviceState.PREPARED -> PreparedContent(ui, vm, onNavigate)
+                DeviceState.DEGOOGLE_PREPARED -> PurePreparedContent(ui, vm)
+                DeviceState.DEGOOGLE_ACTIVE -> PureActiveContent(ui, vm)
+                DeviceState.MICROG_BOOTED -> BootedContent(ui, vm)
+                DeviceState.MICROG_NEEDS_SETUP, DeviceState.MICROG_ACTIVE,
+                DeviceState.MICROG_ACTIVE_BACKED_UP -> ActiveContent(
+                    ui, { vm.restoreGoogle() },
+                )
+                DeviceState.RESTORE_PREPARED -> RestorePreparedContent(ui, vm)
+                DeviceState.ERROR -> ErrorContent(ui, vm, onNavigate)
+                DeviceState.PREPARING -> Unit
+            }
         }
 
         if (ui.state != DeviceState.ERROR && ui.error != null &&
@@ -969,4 +975,74 @@ private fun openMicrogSettings(context: android.content.Context) {
                 )
             }
         }
+}
+
+@Composable
+private fun ApexTransactionContent(ui: UiState, vm: AppViewModel) {
+    val apex = ui.apex
+    InfoCard(
+        title = stringResource(
+            when (apex.action) {
+                ApexAction.RESTORE_OPTIONAL -> R.string.apex_card_active_title
+                ApexAction.WAIT -> R.string.apex_card_running_title
+                ApexAction.BLOCKED -> R.string.apex_card_blocked_title
+                ApexAction.RESTORE_REQUIRED, ApexAction.NONE -> R.string.apex_card_interrupted_title
+            },
+        ),
+    ) {
+        Text(
+            text = stringResource(
+                when (apex.action) {
+                    ApexAction.RESTORE_OPTIONAL -> R.string.apex_card_active_desc
+                    ApexAction.WAIT -> R.string.apex_card_running_desc
+                    ApexAction.BLOCKED -> R.string.apex_card_blocked_desc
+                    ApexAction.RESTORE_REQUIRED, ApexAction.NONE -> R.string.apex_card_interrupted_desc
+                },
+            ),
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.padding(top = 8.dp),
+        )
+        if (apex.bootChanged) {
+            Spacer(Modifier.height(8.dp))
+            Text(stringResource(R.string.apex_card_reboot_detected), style = MaterialTheme.typography.bodyMedium)
+        }
+        if (apex.nativeLibsUnavailable) {
+            Spacer(Modifier.height(8.dp))
+            Text(stringResource(R.string.apex_card_native_libs), style = MaterialTheme.typography.bodyMedium)
+        }
+        if (apex.lastAttemptBlocked) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                stringResource(R.string.apex_card_last_blocked),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+        if (!apex.scopeSupported) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                stringResource(R.string.apex_card_scope_unsupported),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        TechnicalBlock(text = "phase=${apex.phase ?: "unknown"}\nresult=${apex.lastResult ?: "-"}")
+    }
+    if (apex.offersRestore) {
+        SlideToExecute(
+            label = stringResource(R.string.apex_slide_restore),
+            enabled = !ui.operationInProgress,
+            onExecute = { vm.restoreApexStock() },
+        )
+    } else if (apex.action == ApexAction.WAIT) {
+        Button(
+            onClick = { vm.refresh() },
+            enabled = !ui.operationInProgress,
+            modifier = Modifier.fillMaxWidth().height(56.dp),
+            shape = RoundedCornerShape(0.dp),
+        ) {
+            Text(stringResource(R.string.apex_refresh_status))
+        }
+    }
 }

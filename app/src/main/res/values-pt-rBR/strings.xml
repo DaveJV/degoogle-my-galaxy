@@ -369,4 +369,21 @@
     <string name="backup_dialog_delete_title">Excluir backup permanentemente?</string>
     <string name="backup_dialog_delete_desc">Os arquivos em /data/local/tmp/microg-backup serão apagados. Esta ação não pode ser desfeita.</string>
     <string name="backup_dialog_delete_btn">Excluir</string>
+    <string name="apex_card_active_title">microG ativo no APEX do GMS (experimental)</string>
+    <string name="apex_card_active_desc">O microG substitui o Google Play Services por meio de uma montagem temporária. Os dados originais do Google Play Services ficam guardados neste aparelho. Você pode voltar aos serviços originais do Google a qualquer momento.</string>
+    <string name="apex_card_interrupted_title">Restauração necessária</string>
+    <string name="apex_card_interrupted_desc">Uma transação do APEX do Google Play Services foi interrompida. Os dados originais estão guardados neste aparelho. Restaure para devolver os serviços do Google ao estado original.</string>
+    <string name="apex_card_running_title">Processo root em execução</string>
+    <string name="apex_card_running_desc">O processo de restauração ainda está em execução. O Android pode reiniciar a interface durante o processo. Verifique novamente em instantes.</string>
+    <string name="apex_card_blocked_title">Estado do APEX ilegível</string>
+    <string name="apex_card_blocked_desc">Não foi possível ler o estado da transação com segurança. Nenhuma ação é oferecida. Mantenha o root disponível e colete o log do processo para análise.</string>
+    <string name="apex_card_reboot_detected">Houve uma reinicialização completa durante a transação. A montagem temporária foi desfeita; a restauração continua a partir do registro salvo agora que o root está disponível novamente.</string>
+    <string name="apex_card_native_libs">Limitação conhecida: as bibliotecas nativas do microG não carregam neste modo, então recursos que dependem delas ficam indisponíveis.</string>
+    <string name="apex_card_last_blocked">A última tentativa parou em uma verificação de segurança. Nada foi apagado; você pode tentar novamente e o processo revalida cada etapa.</string>
+    <string name="apex_card_scope_unsupported">Este firmware não corresponde à versão validada. A restauração não é oferecida.</string>
+    <string name="apex_slide_restore">Deslize para restaurar o Google Play Services</string>
+    <string name="apex_refresh_status">Verificar novamente</string>
+    <string name="apex_restore_starting">Iniciando o processo de restauração do APEX…</string>
+    <string name="apex_restore_launched">Processo de restauração iniciado. O Android vai reiniciar a interface; abra este app novamente depois para ver o resultado.</string>
+    <string name="apex_restore_failed">Não foi possível iniciar o processo de restauração do APEX.</string>
 </resources>

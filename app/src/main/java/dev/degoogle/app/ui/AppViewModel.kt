@@ -7,6 +7,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.degoogle.app.backup.BackupManager
 import dev.degoogle.app.data.Prefs
+import dev.degoogle.app.domain.ApexAction
+import dev.degoogle.app.domain.ApexTransactionStatus
 import dev.degoogle.app.domain.DeviceState
 import dev.degoogle.app.domain.OperationMode
 import dev.degoogle.app.domain.CompatibilityEngine
@@ -23,6 +25,7 @@ import dev.degoogle.app.reboot.BackendRebootController
 import dev.degoogle.app.reboot.RebootController
 import dev.degoogle.app.reboot.SoftRebootFailure
 import dev.degoogle.app.reboot.SoftRebootResult
+import dev.degoogle.app.root.ApexWorkerRunner
 import dev.degoogle.app.root.BackendInstaller
 import dev.degoogle.app.root.BackendRunner
 import dev.degoogle.app.root.SuRootExecutor
@@ -79,6 +82,9 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
         )
     }
     private val backupManager = backend?.let { BackupManager(executor) }
+    private val apexWorker = BackendInstaller(app).ensureApexWorkerInstalled()?.let {
+        ApexWorkerRunner(executor, it.absolutePath)
+    }
     private val reboot: RebootController? = backend?.let { BackendRebootController(it) }
 
     private val _ui = MutableStateFlow(UiState.INITIAL)
@@ -175,6 +181,15 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
                     )
                 }
                 return@launchGuarded
+            }
+
+            // Read-only; reported even if the legacy probe fails afterwards.
+            val apexStatus = apexWorker?.status()
+            _ui.update {
+                it.copy(
+                    apex = apexStatus ?: if (apexWorker == null) ApexTransactionStatus.NONE
+                    else ApexTransactionStatus.NONE.copy(present = true, action = ApexAction.BLOCKED),
+                )
             }
 
             val probe = backend.probe()
@@ -823,6 +838,41 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
                 )
             }
             refresh()
+        }
+    }
+
+    /**
+     * Starts the journal-driven Android 17 GMS APEX restore in a detached root
+     * supervisor. Stopping the framework ends this process; the result is read
+     * from the worker status when the app is opened again.
+     */
+    fun restoreApexStock() {
+        val current = _ui.value
+        if (current.refreshing || current.operationInProgress || !current.apex.offersRestore) return
+        val worker = apexWorker ?: return
+        launchGuarded {
+            clearOperationError()
+            _ui.update {
+                it.copy(
+                    operationInProgress = true,
+                    steps = listOf(StepLog(null, app.getString(R.string.apex_restore_starting))),
+                )
+            }
+            val result = worker.restore()
+            _ui.update {
+                it.copy(
+                    operationInProgress = false,
+                    steps = it.steps.plusUnlessDuplicate(StepLog(
+                        result.succeeded,
+                        app.getString(
+                            if (result.succeeded) R.string.apex_restore_launched else R.string.apex_restore_failed,
+                        ),
+                    )).takeLast(MAX_OPERATION_LOG_LINES),
+                    error = if (result.succeeded) null else app.getString(R.string.apex_restore_failed),
+                    errorDetail = if (result.succeeded) null else result.stderr.trim().takeLast(400),
+                )
+            }
+            if (!result.succeeded) refresh()
         }
     }
 
