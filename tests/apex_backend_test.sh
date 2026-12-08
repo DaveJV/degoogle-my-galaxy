@@ -184,6 +184,10 @@ printf 'ACTIVE\n' > "$TMP/apex-txn/phase"
 if ( apex_transaction_gate ); then echo 'gate allowed active transaction'; exit 1; fi; ok
 printf 'RESTORED\n' > "$TMP/apex-txn/phase"
 ( apex_transaction_gate ) || { echo 'gate refused restored transaction'; exit 1; }; ok
-grep -q '^    apex_transaction_gate$' "$BACKEND" && [ "$(grep -c '^    apex_transaction_gate$' "$BACKEND")" = 3 ]; ok
+[ "$(grep -c '^    apex_transaction_gate$' "$BACKEND")" = 1 ]; ok
+for op in finalize soft_reboot; do
+    awk -v op="$op" '$0==op"()" { found=1 } found && /^    require_lock$/ { locked=1 } found && /^}/ { exit } END { exit !locked }' "$BACKEND"
+done
+ok
 cmp "$BACKEND" "$ROOT/app/src/main/assets/root/degoogle.sh"
 printf '%s APEX backend assertions passed; asset parity confirmed.\n' "$PASS"

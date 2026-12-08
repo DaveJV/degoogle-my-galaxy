@@ -150,6 +150,9 @@ apex_platform_start()
     apex_platform_same_boot || return 1
     date +'%m-%d %H:%M:%S.000' > "$APEX_COORD_DIR/start.time" || return 1
     if [ "$(getprop init.svc.zygote)" != running ]; then
+        if [ "${1:-}" = stock ]; then
+            apex_platform_stopped && apex_platform_all_clear && apex_platform_stopped || return 1
+        fi
         start || return 1
     fi
     while [ "$n" -le "$limit" ]; do
@@ -317,10 +320,7 @@ apex_platform_bind()
 # first prove no bind survives anywhere.
 apex_platform_start_stock()
 {
-    if [ "$(getprop init.svc.zygote)" != running ]; then
-        apex_platform_stopped && apex_platform_all_clear || return 1
-    fi
-    apex_platform_start
+    apex_platform_start stock
 }
 
 # ---------------------------------------------------------------- cache

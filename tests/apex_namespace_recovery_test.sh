@@ -40,6 +40,11 @@ mk 2/task/2/ns/mnt 'mnt:[1]'; mk 2/task/3/ns/mnt 'mnt:[2]'; mkdir -p "$P/2/fd"
 mk 3/task/3/ns/mnt 'mnt:[1]'; mk 3/fd/5 'mnt:[9]'; mk 3/fd/6 'pipe:[77]'
 printf '20 1 0:4 mnt:[9] /dev/pinned rw - nsfs nsfs rw\n' > "$P/3/mountinfo"
 printf '1 0 7:88 / / ro - erofs /dev/block/loop11 ro\n' > "$P/1/mountinfo"
+# Live synthetic threads must expose readable status and descriptor tables.
+for t in "$P"/*/task/*; do
+    mkdir -p "$t/fd"
+    printf '1 (fixture) S 1 0\n' > "$t/stat"
+done
 readlink() { case "$1" in "$P"/*) cat "$1";; *) command readlink "$@";; esac; }
 inv="$(apex_ns_inventory)"
 [ "$(printf '%s\n' "$inv" | wc -l | tr -d ' ')" = 3 ]
@@ -60,3 +65,17 @@ mk 2/task/3/ns/mnt 'mnt:[2]'; printf '3 (worker) S 1 0\n' > "$P/2/task/3/stat"
 mv "$P/2/task/3/fd" "$P/2/task/3/fd.hidden"; reject apex_ns_inventory
 printf '3 (worker) Z 1 0\n' > "$P/2/task/3/stat"; apex_ns_inventory >/dev/null
 echo 'Namespace inventory: task, thread and descriptor-pinned namespaces; thread descriptor pins and orphan nsfs pin refused; unreadable task fails'
+
+# An unreadable still-existing task or descriptor cannot be treated as gone.
+rm -f "$P/2/task/3/ns/mnt" "$P/2/task/3/stat"
+reject apex_ns_inventory
+printf '3 (worker) Z 1 0\n' > "$P/2/task/3/stat"
+apex_ns_inventory >/dev/null
+mk 3/fd/8 'mnt:[13]'
+readlink() {
+    case "$1" in "$P/3/fd/8") return 1;; "$P"/*) cat "$1";; *) command readlink "$@";; esac
+}
+reject apex_ns_inventory
+rm "$P/3/fd/8"
+apex_ns_inventory >/dev/null
+echo 'Unreadable existing task and descriptor rejected'

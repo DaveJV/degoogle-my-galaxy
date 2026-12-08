@@ -1049,7 +1049,8 @@ apex_ns_task_live()
 {
     local line rest state
     [ -d "$1" ] || return 1
-    line="$(cat "$1/stat" 2>/dev/null)" || return 1
+    # Failure to read a still-existing task is not proof of exit.
+    line="$(cat "$1/stat" 2>/dev/null)" || { [ -d "$1" ]; return $?; }
     rest="${line##*) }"
     [ "$rest" != "$line" ] || return 0
     state="${rest%% *}"
@@ -1085,7 +1086,12 @@ apex_ns_inventory()
             if ! ls "$t/fd" >/dev/null 2>&1 && apex_ns_task_live "$t"; then return 1; fi
         done
         for fd in "$p"/fd/* "$p"/task/[0-9]*/fd/*; do
-            ns="$(readlink "$fd" 2>/dev/null)" || continue
+            if ! ns="$(readlink "$fd" 2>/dev/null)"; then
+                # A vanished descriptor is fine; a present but unreadable
+                # descriptor might pin a mount namespace.
+                if [ -L "$fd" ] || [ -e "$fd" ]; then return 1; fi
+                continue
+            fi
             case "$ns" in mnt:\[[0-9]*\]) ;; *) continue;; esac
             case "$seen" in *" $ns "*) continue;; esac
             seen="$seen$ns "
@@ -1630,6 +1636,9 @@ apex_platform_start()
     apex_platform_same_boot || return 1
     date +'%m-%d %H:%M:%S.000' > "$APEX_COORD_DIR/start.time" || return 1
     if [ "$(getprop init.svc.zygote)" != running ]; then
+        if [ "${1:-}" = stock ]; then
+            apex_platform_stopped && apex_platform_all_clear && apex_platform_stopped || return 1
+        fi
         start || return 1
     fi
     while [ "$n" -le "$limit" ]; do
@@ -1797,10 +1806,7 @@ apex_platform_bind()
 # first prove no bind survives anywhere.
 apex_platform_start_stock()
 {
-    if [ "$(getprop init.svc.zygote)" != running ]; then
-        apex_platform_stopped && apex_platform_all_clear || return 1
-    fi
-    apex_platform_start
+    apex_platform_start stock
 }
 
 # ---------------------------------------------------------------- cache

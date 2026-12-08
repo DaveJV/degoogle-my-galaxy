@@ -2641,7 +2641,7 @@ appop_ok()
 finalize()
 {
     check_root
-    apex_transaction_gate
+    require_lock
 
     # The package may be in a different directory in experimental mode; post-boot
     # validation must use the locator from the same transaction.
@@ -3709,7 +3709,7 @@ post_boot_validate()
 soft_reboot()
 {
     check_root
-    apex_transaction_gate
+    require_lock
     local source now last attempts cooldown elapsed remaining previous_state restart_identity method selected_identity current_identity
     local power_output power_status
     collect_facts
