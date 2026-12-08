@@ -40,29 +40,32 @@ check_source() {
     done
 }
 touch "$tmp/guard-fail"
-rc=0; apex_batch_move "${args[@]}" 10001 10002 10003 || rc=$?
+rc=0; apex_batch_move "${args[@]}" 10001 10002 || rc=$?
 [ "$rc" = 1 ]
 check_source
 rm "$tmp/guard-fail"
 touch "$tmp/fail"
-rc=0; apex_batch_move "${args[@]}" 10001 10002 10003 || rc=$?
+rc=0; apex_batch_move "${args[@]}" 10001 10002 || rc=$?
 [ "$rc" = 1 ]
 check_source
 grep -qx state=RETURNED "$fixture_journal/ce.com.google.android.gms"
 rm "$tmp/fail" "$fixture_journal/"*
-apex_batch_move "${args[@]}" 10001 10002 10003
+apex_batch_move "${args[@]}" 10001 10002
 for c in ce de; do
-    for p in com.google.android.gms com.android.vending com.google.android.gsf; do
+    for p in com.google.android.gms com.android.vending; do
         [ "$(cat "$tmp/$c/misc/degoogle-apex.test/$p/sentinel")" = "$c/$p" ]
         [ ! -e "$tmp/$c/user/$p" ]
     done
+    [ "$(cat "$tmp/$c/user/com.google.android.gsf/sentinel")" = "$c/com.google.android.gsf" ]
+    [ ! -e "$tmp/$c/misc/degoogle-apex.test/com.google.android.gsf" ]
+    [ ! -e "$fixture_journal/$c.com.google.android.gsf" ]
 done
-mkdir "$tmp/de/user/com.google.android.gsf"
+mkdir "$tmp/de/user/com.android.vending"
 rc=0; apex_batch_return "${args[@]}" || rc=$?
 [ "$rc" = 1 ]
-[ -f "$fixture_de/com.google.android.gsf/sentinel" ]
-rmdir "$tmp/de/user/com.google.android.gsf"
+[ -f "$fixture_de/com.android.vending/sentinel" ]
+rmdir "$tmp/de/user/com.android.vending"
 apex_batch_return "${args[@]}"
 check_source
 apex_batch_return "${args[@]}"
-echo 'PASS: guard, partial failure rollback, six-directory move, conflict and idempotent recovery'
+echo 'PASS: guard, partial failure rollback, four-directory move, GSF untouched, conflict and idempotent recovery'
