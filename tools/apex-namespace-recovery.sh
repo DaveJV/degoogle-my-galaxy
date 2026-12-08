@@ -69,23 +69,28 @@ apex_ns_undo_one()
 }
 
 # Every reachable mount namespace once, as "<mnt:[id]> <nsenter path>":
-# task namespaces (all threads) and namespaces pinned only by open
-# descriptors. An nsfs mount pinning a namespace that no task or descriptor
-# reaches cannot be entered safely, so the whole inventory fails.
+# task namespaces (all threads) and namespaces pinned only by an open
+# descriptor in any thread's descriptor table. A task that still exists but
+# cannot be read fails the inventory. An nsfs mount pinning a namespace that
+# no task or descriptor reaches cannot be entered safely, so it fails too.
 apex_ns_inventory()
 {
     local proc="${APEX_PROC:-/proc}" p t fd ns seen=" " out="" pinned root
     for p in "$proc"/[0-9]*; do
         [ -d "$p" ] || continue
         for t in "$p"/task/[0-9]*; do
-            ns="$(readlink "$t/ns/mnt" 2>/dev/null)" || continue
-            case "$ns" in mnt:\[[0-9]*\]) ;; *) continue;; esac
-            case "$seen" in *" $ns "*) continue;; esac
-            seen="$seen$ns "
-            out="$out$ns $t/ns/mnt
-"
+            if ! ns="$(readlink "$t/ns/mnt" 2>/dev/null)"; then
+                [ ! -d "$t" ] || return 1
+                continue
+            fi
+            case "$ns" in mnt:\[[0-9]*\]) ;; *) return 1;; esac
+            case "$seen" in *" $ns "*) ;; *)
+                seen="$seen$ns "
+                out="$out$ns $t/ns/mnt
+";;
+            esac
         done
-        for fd in "$p"/fd/*; do
+        for fd in "$p"/fd/* "$p"/task/[0-9]*/fd/*; do
             ns="$(readlink "$fd" 2>/dev/null)" || continue
             case "$ns" in mnt:\[[0-9]*\]) ;; *) continue;; esac
             case "$seen" in *" $ns "*) continue;; esac

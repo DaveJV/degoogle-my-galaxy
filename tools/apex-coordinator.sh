@@ -36,6 +36,7 @@ apex_coord_transition()
         RESTORE_FACTORY_START:RESTORE_INSTALLING|RESTORE_INSTALLING:RESTORE_STOCK_VERIFIED|\
         RESTORE_STOCK_VERIFIED:RESTORE_DATA_QUIESCING|RESTORE_DATA_QUIESCING:RESTORE_DATA_RETURNING|\
         RESTORE_DATA_RETURNING:RESTORE_FINAL_START|RESTORE_FINAL_START:RESTORED|\
+        ABORTING:ABORT_STARTING|ABORT_STARTING:ABORTED|\
         PREPARED:ABORTED|REBOOTED:ABORTED|REBOOTED:RESTORE_QUIESCING|\
         REBOOTED:RESTORE_FACTORY_START|REBOOTED:RESTORE_DATA_QUIESCING|\
         REBOOTED:RESTORE_FINAL_START) ;;
@@ -65,24 +66,35 @@ apex_coord_return_data()
         "$APEX_DE_VAULT" "$APEX_COORD_DIR" apex_platform_guard
 }
 
-# This path is valid only before any possible package scan. Never use it
-# once the durable start fence exists, even if start itself reported failure.
+# Raw returns are valid only before any possible package scan. ABORT_STARTING
+# is journaled before the fence, so an interruption after the fence resumes
+# with start and verification only, never with another raw return.
 apex_coord_abort()
 {
     local phase
     phase="$(apex_coord_state)" || return 2
-    if [ "$phase" != ABORTING ]; then
-        apex_coord_transition "$phase" ABORTING || return 2
-    fi
+    case "$phase" in
+        ABORT_STARTING) apex_coord_abort_finish; return $?;;
+        ABORTING) ;;
+        *) apex_coord_transition "$phase" ABORTING || return 2;;
+    esac
     apex_platform_quiesce && apex_platform_guard || return 2
     apex_artifact_before_start "$APEX_CODE_VAULT" || return 2
     apex_platform_unbind || return 2
     apex_coord_return_data || return 2
     apex_coord_return_code || return 2
     apex_platform_cache || return 2
-    apex_artifact_fence_start "$APEX_CODE_VAULT" || return 2
-    apex_platform_start && apex_platform_verify_stock && apex_platform_verify_return || return 2
-    apex_coord_transition ABORTING ABORTED || return 2
+    apex_coord_transition ABORTING ABORT_STARTING || return 2
+    apex_coord_abort_finish
+}
+
+apex_coord_abort_finish()
+{
+    if apex_artifact_before_start "$APEX_CODE_VAULT"; then
+        apex_artifact_fence_start "$APEX_CODE_VAULT" || return 2
+    fi
+    apex_platform_start_stock && apex_platform_verify_stock && apex_platform_verify_return || return 2
+    apex_coord_transition ABORT_STARTING ABORTED || return 2
     return 1
 }
 
@@ -120,8 +132,10 @@ apex_coord_activate()
     return 2
 }
 
-# Settle interrupted data intents from physical location. A rename either
-# happened or not; record the observed state before any further step.
+# Settle interrupted data intents by locating the original inode alone. A
+# rename either happened or not. After a reboot Android may have recreated a
+# replacement at the live path; that replacement is quarantined later and
+# never decides where the original is.
 apex_coord_settle()
 {
     local cls vault file state src dst identity loc
@@ -136,11 +150,33 @@ apex_coord_settle()
         dst="$vault/com.google.android.gms"
         identity="$(sed -n 's/^identity=//p' "$file")"
         [ "$(cat "$file")" = "$(printf 'schema=1\nstate=%s\nsource=%s\nvault=%s\nidentity=%s\n' "$state" "$src" "$dst" "$identity")" ] || return 1
-        loc="$(apex_data_location "$src" "$dst" "$identity")" || return 1
-        case "$loc" in
-            VAULT) apex_data_record "$file" PRESERVED "$src" "$dst" "$identity" || return 1;;
-            SOURCE) apex_data_record "$file" RETURNED "$src" "$dst" "$identity" || return 1;;
-        esac
+        [ -n "$identity" ] || return 1
+        if [ "$(apex_data_identity "$dst" 2>/dev/null)" = "$identity" ]; then
+            apex_data_record "$file" PRESERVED "$src" "$dst" "$identity" || return 1
+        elif [ "$(apex_data_identity "$src" 2>/dev/null)" = "$identity" ] && apex_data_absent "$dst"; then
+            apex_data_record "$file" RETURNED "$src" "$dst" "$identity" || return 1
+        else
+            return 1
+        fi
+    done
+}
+
+# Quarantine one class. A slot already holding an earlier replacement is
+# never reused: a later replacement (recreated after a reboot) goes to the
+# next free numbered slot.
+apex_coord_quarantine_class()
+{
+    local cls="$1" slot="$2" vault="$3" s="$2" i=0 rec src
+    src="$(apex_data_plan_path "$cls" 0 com.google.android.gms)" || return 1
+    while :; do
+        rec="$APEX_COORD_DIR/$cls.com.google.android.gms.$s"
+        if [ -f "$rec" ] && [ "$(sed -n 's/^state=//p' "$rec")" = PRESERVED ] && ! apex_data_absent "$src"; then
+            i=$((i+1)); [ "$i" -le 9 ] || return 1
+            s="$slot.$i"; continue
+        fi
+        apex_data_quarantine "$cls" "$s" "$APEX_UID" "$APEX_POLICY" "$APEX_RENAME" \
+            "$vault" "$APEX_COORD_DIR" apex_platform_guard
+        return $?
     done
 }
 
@@ -158,8 +194,7 @@ apex_coord_quarantine()
             continue
         fi
         [ "$(sed -n 's/^state=//p' "$file")" != RETURNED ] || continue
-        apex_data_quarantine "$cls" "$slot" "$APEX_UID" "$APEX_POLICY" "$APEX_RENAME" \
-            "$vault" "$APEX_COORD_DIR" apex_platform_guard || return 1
+        apex_coord_quarantine_class "$cls" "$slot" "$vault" || return 1
     done
 }
 
@@ -193,7 +228,7 @@ apex_coord_restore()
                 apex_platform_unbind && apex_platform_cache && apex_coord_quarantine microg || return 2
                 next=RESTORE_FACTORY_START;;
             RESTORE_FACTORY_START)
-                apex_platform_start && apex_platform_verify_factory || return 2
+                apex_platform_start_stock && apex_platform_verify_factory || return 2
                 next=RESTORE_INSTALLING;;
             RESTORE_INSTALLING)
                 apex_platform_reinstall && apex_platform_verify_stock || return 2
@@ -207,7 +242,7 @@ apex_coord_restore()
                 apex_coord_quarantine stock && apex_coord_return_data || return 2
                 next=RESTORE_FINAL_START;;
             RESTORE_FINAL_START)
-                apex_platform_start && apex_platform_verify_stock && apex_platform_verify_return || return 2
+                apex_platform_start_stock && apex_platform_verify_stock && apex_platform_verify_return || return 2
                 next=RESTORED;;
             *) return 2;;
         esac
@@ -274,7 +309,7 @@ apex_coord_reboot_resume()
     local from next
     from="$(cat "$APEX_COORD_DIR/rebooted-from")" || return 1
     case "$from" in
-        PREPARED|QUIESCING|QUIESCED|PRESERVING|PRESERVED|BINDING|BOUND|ABORTING)
+        PREPARED|QUIESCING|QUIESCED|PRESERVING|PRESERVED|BINDING|BOUND|ABORTING|ABORT_STARTING)
             if ! apex_coord_moved; then
                 apex_platform_verify_stock || return 1
                 apex_coord_transition REBOOTED ABORTED || return 1
@@ -306,7 +341,7 @@ apex_coord_recover()
     fi
     case "$phase" in
         PREPARED) apex_coord_transition PREPARED ABORTED || return 2;;
-        QUIESCING|QUIESCED|PRESERVING|PRESERVED|BINDING|BOUND|ABORTING)
+        QUIESCING|QUIESCED|PRESERVING|PRESERVED|BINDING|BOUND|ABORTING|ABORT_STARTING)
             rc=0; apex_coord_abort || rc=$?
             [ "$rc" = 1 ] || return 2;;
         ACTIVE) [ "${1:-}" = restore ] || return 0

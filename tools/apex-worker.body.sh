@@ -21,37 +21,38 @@ apex_worker_starttime()
     printf '%s\n' "$rest" | awk '{print $20}'
 }
 
-# Lock owner: "<pid> <starttime> <boot>". A holder from another boot or a
-# dead/reused PID is stale.
-apex_worker_lock_alive()
-{
-    local owner pid start boot
-    owner="$(cat "$APEX_COORD_DIR/lock/owner" 2>/dev/null)" || return 1
-    set -- $owner
-    [ "$#" = 3 ] || return 1
-    pid="$1"; start="$2"; boot="$3"
-    [ "$boot" = "$(apex_artifact_boot_id)" ] &&
-        [ "$(apex_worker_starttime "$pid")" = "$start" ]
-}
+# Kernel-held exclusive lock on fd 9, outside the transaction directory so
+# staging, discard, recovery and the watchdog share it. It is released only
+# when the holder and every child that inherited fd 9 have exited, so a dead
+# supervisor never leaves a stale lock and a reused PID cannot hold it.
+APEX_LOCK_FILE="${APEX_LOCK_FILE:-/data/adb/degoogle-apex.lock}"
 
 apex_worker_lock()
 {
-    local me="${APEX_SELF_PID:-$$}" start
-    start="$(apex_worker_starttime "$me")" || return 1
-    if ! mkdir "$APEX_COORD_DIR/lock" 2>/dev/null; then
-        ! apex_worker_lock_alive || return 1
-        rm -f "$APEX_COORD_DIR/lock/owner" && rmdir "$APEX_COORD_DIR/lock" || return 1
-        mkdir "$APEX_COORD_DIR/lock" || return 1
+    local n=0 me="${APEX_SELF_PID:-$$}"
+    (umask 077; : >> "$APEX_LOCK_FILE") || return 1
+    exec 9>>"$APEX_LOCK_FILE" || return 1
+    until flock -n 9; do
+        n=$((n+1))
+        if [ "$n" -ge "${APEX_LOCK_TRIES:-10}" ]; then exec 9>&-; return 1; fi
+        apex_sleep 1
+    done
+    if apex_data_private "$APEX_COORD_DIR"; then
+        printf '%s %s\n' "$me" "$(apex_worker_starttime "$me")" > "$APEX_COORD_DIR/owner"
     fi
-    printf '%s %s %s\n' "$me" "$start" "$(apex_artifact_boot_id)" > "$APEX_COORD_DIR/lock/owner"
+    return 0
 }
 
 apex_worker_unlock()
 {
-    local owner
-    owner="$(cat "$APEX_COORD_DIR/lock/owner" 2>/dev/null)" || return 0
-    [ "${owner%% *}" = "${APEX_SELF_PID:-$$}" ] || return 0
-    rm -f "$APEX_COORD_DIR/lock/owner"; rmdir "$APEX_COORD_DIR/lock"
+    exec 9>&-
+}
+
+# Read-only probe: true while any process holds the lock.
+apex_worker_lock_alive()
+{
+    [ -f "$APEX_LOCK_FILE" ] || return 1
+    ! ( exec 8>>"$APEX_LOCK_FILE" && flock -n 8 ) 2>/dev/null
 }
 
 apex_worker_result()
@@ -103,6 +104,7 @@ apex_worker_status()
 apex_worker_require_scope()
 {
     [ "$(id -u)" = 0 ] || { echo 'FAIL: root required' >&2; return 1; }
+    command -v flock >/dev/null 2>&1 || { echo 'FAIL: flock unavailable' >&2; return 1; }
     [ "$(getprop ro.build.fingerprint)" = "$APEX_FINGERPRINT" ] ||
         { echo 'FAIL: unvalidated firmware' >&2; return 1; }
 }
@@ -137,18 +139,20 @@ apex_worker_detach_from_app()
 
 apex_worker_supervise()
 {
-    local mode="$1" rc=0
+    local mode="$1" rc=0 me
     apex_worker_detach_from_app
     apex_worker_lock || { echo 'worker lock held' >&2; return 3; }
     trap 'apex_worker_unlock' EXIT
     trap 'exit 4' HUP INT TERM
+    me="${APEX_SELF_PID:-$$}"
     if ! apex_platform_load; then
         apex_worker_result BLOCKED:context
         return 2
     fi
     case "$mode" in
         activate|recover|restore)
-            setsid sh "$APEX_WORKER" _watchdog "${APEX_SELF_PID:-$$}" </dev/null >>"$APEX_COORD_DIR/worker.log" 2>&1 &;;
+            setsid sh "$APEX_WORKER" _watchdog "$me" "$(apex_worker_starttime "$me")" \
+                9>&- </dev/null >>"$APEX_COORD_DIR/worker.log" 2>&1 &;;
         watchdog-recover) ;;
         *) return 2;;
     esac
@@ -165,12 +169,15 @@ apex_worker_supervise()
     return "$rc"
 }
 
-# Independent of the app and the supervisor. If the supervisor disappears
-# while the journal is mid-transaction, or holds the framework stopped past
-# the deadline, run one journal-driven recovery and exit.
+# Independent of the app and the supervisor; never holds fd 9 itself until it
+# takes over. If the lock is free while the journal is mid-transaction, the
+# supervisor and all of its children are gone: run one journal-driven
+# recovery under the lock and exit. A supervisor that keeps the framework
+# stopped past the deadline is signalled once, by exact PID and start time.
 apex_worker_watchdog()
 {
-    local holder="$1" phase stopped_since="" now deadline="${APEX_STOP_DEADLINE:-900}"
+    local holder="$1" holder_start="$2" phase stopped_since="" now signalled=0 rc
+    local deadline="${APEX_STOP_DEADLINE:-900}"
     while :; do
         apex_sleep "${APEX_WATCH_INTERVAL:-5}"
         phase="$(apex_coord_state)" || return 1
@@ -179,9 +186,11 @@ apex_worker_watchdog()
             if [ "$(getprop init.svc.zygote)" = stopped ]; then
                 now="$(date +%s)"
                 [ -n "$stopped_since" ] || stopped_since="$now"
-                if [ $((now - stopped_since)) -gt "$deadline" ]; then
+                if [ "$signalled" = 0 ] && [ $((now - stopped_since)) -gt "$deadline" ] &&
+                    [ -n "$holder_start" ] && [ "$(apex_worker_starttime "$holder")" = "$holder_start" ]; then
                     printf 'WATCHDOG_DEADLINE %s\n' "$phase" >> "$APEX_COORD_DIR/events"
                     kill -TERM "$holder" 2>/dev/null
+                    signalled=1
                 fi
             else
                 stopped_since=""
@@ -189,8 +198,10 @@ apex_worker_watchdog()
             continue
         fi
         printf 'WATCHDOG_RECOVER %s\n' "$phase" >> "$APEX_COORD_DIR/events"
-        apex_worker_supervise watchdog-recover
-        return $?
+        rc=0; APEX_LOCK_TRIES=1 apex_worker_supervise watchdog-recover || rc=$?
+        # Lost the race to another worker: keep watching, never run twice.
+        [ "$rc" = 3 ] && continue
+        return "$rc"
     done
 }
 
@@ -199,13 +210,17 @@ apex_worker_watchdog()
 apex_worker_activate()
 {
     APEX_STAGED=""
+    apex_worker_require_scope || return 1
+    apex_worker_lock || { echo 'FAIL: worker lock held' >&2; return 1; }
     if apex_worker_stage "$@"; then
-        setsid sh "$APEX_WORKER" _supervise activate </dev/null >>"$APEX_COORD_DIR/worker.log" 2>&1 &
+        setsid sh "$APEX_WORKER" _supervise activate 9>&- </dev/null >>"$APEX_COORD_DIR/worker.log" 2>&1 &
+        apex_worker_unlock
         apex_worker_emit APEX_LAUNCHED activate
         echo "Supervisor started. Watch: sh $APEX_WORKER status ; log: $APEX_COORD_DIR/worker.log" >&2
         return 0
     fi
     apex_worker_unstage
+    apex_worker_unlock
     return 1
 }
 
@@ -221,7 +236,7 @@ apex_worker_unstage()
             "$APEX_COORD_DIR")
                 rm -f "$d"/bin/apex-fscrypt-policy "$d"/bin/apex-rename-noreplace "$d"/bin/apex-remount-ro
                 rmdir "$d/bin"
-                rm -f "$d"/context "$d"/paths "$d"/cache.expected "$d"/worker.sh "$d"/identity.*                     "$d"/dump.* "$d"/.worker.* "$d"/.others* "$d"/epoch "$d"/worker.log "$d"/result                     "$d"/events "$d"/start.time
+                rm -f "$d"/context "$d"/paths "$d"/cache.expected "$d"/worker.sh "$d"/identity.*                     "$d"/dump.* "$d"/.worker.* "$d"/.others* "$d"/epoch "$d"/worker.log "$d"/result                     "$d"/events "$d"/start.time "$d"/owner "$d"/.accounts
                 rmdir "$d";;
         esac
     done 2>/dev/null
@@ -292,7 +307,8 @@ apex_worker_stage()
         printf 'version=%s\n' "$(apex_worker_active_field "$dump" versionCode)"
         printf 'installer=%s\n' "$(apex_worker_installer "$dump")"
         printf 'stock_sig=%s\n' "$(apex_worker_signature "$dump")"
-        printf 'accounts=%s\n' "$(apex_platform_account_count)"
+        printf 'accounts=%s\n' "$(apex_platform_accounts)"
+        printf 'id_boot=%s\n' "$(apex_artifact_boot_id)"
         printf 'stock_apk_id=%s\nstock_apk_sha=%s\n' "$(apex_txn_id "$APEX_GMS_TARGET")" "$(apex_pkg_hash "$APEX_GMS_TARGET")"
         printf 'stock_xml_id=%s\nxml_sha=%s\n' "$(apex_txn_id "$APEX_XML_TARGET")" "$(apex_pkg_hash "$txn/permissions.xml")"
         printf 'stage_dev=%s\n' "$(apex_platform_devno "$txn/GmsCore.apk")"
@@ -302,7 +318,7 @@ apex_worker_stage()
     } > "$APEX_COORD_DIR/context" || return 1
     sync
     # Every context value must be present and single-line before launching.
-    for name in code version installer stock_sig accounts stock_apk_id stock_apk_sha \
+    for name in code version installer stock_sig accounts id_boot stock_apk_id stock_apk_sha \
             stock_xml_id xml_sha stage_dev; do
         apex_ctx "$name" >/dev/null || { echo "FAIL: context $name" >&2; return 1; }
     done
@@ -319,12 +335,22 @@ apex_worker_discard_unstarted()
     local v
     apex_worker_require_scope || return 1
     apex_data_private "$APEX_COORD_DIR" && apex_platform_load || return 1
-    [ "$(apex_coord_state)" = NEW ] && ! apex_worker_lock_alive || return 1
+    APEX_LOCK_TRIES=1 apex_worker_lock || return 1
+    apex_worker_discard_locked
+    local rc=$?
+    apex_worker_unlock
+    return "$rc"
+}
+
+apex_worker_discard_locked()
+{
+    local v
+    [ "$(apex_coord_state)" = NEW ] || return 1
     for v in "$APEX_CODE_VAULT" "$APEX_CE_VAULT" "$APEX_DE_VAULT"; do
         apex_data_private "$v" && [ -z "$(ls -A "$v")" ] || return 1
     done
     [ "$(ls -A "$APEX_TXN" | LC_ALL=C sort | tr '\n' ' ')" = 'GmsCore.apk permissions.xml ' ] || return 1
-    [ "$(apex_platform_in_ns /proc/1/ns/mnt _ns-rows)" = 0 ] || return 1
+    [ "$(apex_platform_init_rows)" = 0 ] || return 1
     APEX_STAGED="$APEX_DE_VAULT $APEX_CE_VAULT $APEX_CODE_VAULT $APEX_TXN $APEX_COORD_DIR"
     apex_worker_unstage
     apex_data_absent "$APEX_COORD_DIR"
@@ -374,12 +400,13 @@ apex_worker_main()
             apex_worker_activate "$3" "$4" "$5" "$self";;
         discard-unstarted) apex_worker_discard_unstarted;;
         _supervise) apex_worker_supervise "$2";;
-        _watchdog) apex_worker_watchdog "$2";;
-        _init-bind) apex_platform_load && apex_platform_bind_here;;
+        _watchdog) apex_worker_watchdog "$2" "${3:-}";;
+        _init-bind) apex_platform_entered_ok && apex_platform_load && apex_platform_bind_here;;
         _init-undo) apex_platform_load && apex_platform_undo_here init;;
         _ns-undo) apex_platform_load && apex_platform_undo_here other;;
         _ns-rows) apex_platform_rows_here;;
         _hash)
+            apex_platform_entered_ok || return 1
             case "$2" in "$APEX_GMS_TARGET"|"$APEX_XML_TARGET") apex_pkg_hash "$2";; *) return 2;; esac;;
         *) echo 'usage: status|recover|restore' >&2; return 2;;
     esac

@@ -48,4 +48,9 @@ printf '%s\n' "$inv" | grep -qx "mnt:\[2\] $P/2/task/3/ns/mnt"
 printf '%s\n' "$inv" | grep -qx "mnt:\[9\] $P/3/fd/5"
 printf '21 1 0:4 mnt:[42] /dev/orphan rw - nsfs nsfs rw\n' >> "$P/3/mountinfo"
 reject apex_ns_inventory
-echo 'Namespace inventory: task, thread and descriptor-pinned namespaces; orphan nsfs pin refused'
+# A thread-private descriptor table pinning a namespace is found.
+sed -i '$d' "$P/3/mountinfo"; mk 2/task/3/fd/7 'mnt:[11]'
+apex_ns_inventory | grep -qx "mnt:\[11\] $P/2/task/3/fd/7"
+# A present task whose namespace link cannot be read fails the inventory.
+rm "$P/2/task/3/ns/mnt"; reject apex_ns_inventory
+echo 'Namespace inventory: task, thread and descriptor-pinned namespaces; thread descriptor pins and orphan nsfs pin refused; unreadable task fails'

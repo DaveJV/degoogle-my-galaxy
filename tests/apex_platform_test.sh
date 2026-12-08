@@ -146,11 +146,13 @@ printf 'expected\n' > "$APEX_COORD_DIR/cache.expected"
 verify_ok=1; ns_rows=0; zygote=stopped; server=""
 apex_stock_cache_verify() { [ "$verify_ok" = 1 ]; }
 apex_cache_plan() { [ -e "$entry" ] && echo "$entry"; return 0; }
-apex_platform_in_ns() { [ "$2" = _ns-rows ] && echo "$ns_rows"; }
+saved_all_clear="$(declare -f apex_platform_all_clear)"
+apex_platform_all_clear() { [ "$ns_rows" = 0 ]; }
 echo stock > "$entry"
 apex_platform_cache; [ -e "$entry" ]; ok
 verify_ok=0; ns_rows=2; reject apex_platform_cache; [ -e "$entry" ]; ok
-ns_rows=0; apex_platform_cache; [ ! -e "$entry" ] && ls "$APEX_CODE_VAULT" | grep -q '^cache[.].*PrebuiltGmsCoreVic'; ok
+ns_rows=0; zygote=running; server=333; reject apex_platform_cache; [ -e "$entry" ]; zygote=stopped; server=""; ok
+apex_platform_cache; [ ! -e "$entry" ] && ls "$APEX_CODE_VAULT" | grep -q '^cache[.].*PrebuiltGmsCoreVic'; ok
 apex_platform_cache; ok
 
 # ---- namespace-aware unbind: other namespaces first, init last, then zero rows
@@ -160,12 +162,22 @@ mnt:[7] /proc/700/fd/9
 mnt:[5] /proc/500/task/500/ns/mnt'
 apex_ns_inventory() { printf '%s\n' "$ns_inv"; }
 readlink() { if [ "$1" = /proc/1/ns/mnt ]; then echo 'mnt:[1]'; else command readlink "$@"; fi; }
-remaining_rows=0
-apex_platform_in_ns() { echo "$1 $2" >> "$calls"; [ "$2" != _ns-rows ] || echo "$remaining_rows"; }
+remaining_rows=0; extra_pin=""
+eval "$saved_all_clear"
+apex_platform_in_ns() {
+    echo "$1 $2 $3" >> "$calls"
+    [ "$3" != _ns-rows ] || { echo "$remaining_rows"; [ -z "$extra_pin" ] || echo "pin $extra_pin"; }
+}
 : > "$calls"; apex_platform_unbind
-grep -v _ns-rows "$calls" | head -3 | tr '\n' ';' | grep -qx '/proc/700/fd/9 _ns-undo;/proc/500/task/500/ns/mnt _ns-undo;/proc/1/ns/mnt _init-undo;'; ok
-! grep -q '^/proc/1/task/1/ns/mnt _ns-undo' "$calls"; ok
+grep -v _ns-rows "$calls" | head -3 | tr '\n' ';' | grep -qx '/proc/700/fd/9 mnt:\[7\] _ns-undo;/proc/500/task/500/ns/mnt mnt:\[5\] _ns-undo;/proc/1/ns/mnt mnt:\[1\] _init-undo;'; ok
+! grep -q '^/proc/1/task/1/ns/mnt .* _ns-undo' "$calls"; ok
+[ "$(grep -c '_ns-rows$' "$calls")" = 3 ]; ok
 remaining_rows=1; reject apex_platform_unbind; remaining_rows=0; ok
+extra_pin='mnt:[5]'; apex_platform_unbind; ok
+extra_pin='mnt:[99]'; reject apex_platform_unbind; extra_pin=""; ok
+zygote=stopped; server=""; : > "$calls"; apex_platform_start_stock >/dev/null 2>&1 || true
+grep -q '_ns-rows$' "$calls"; ok
+zygote=stopped; server=""; remaining_rows=1; : > "$calls"; reject apex_platform_start_stock; ! grep -qx start "$calls"; remaining_rows=0; ok
 apex_ns_inventory() { return 1; }; reject apex_platform_unbind; ok
 
 # ---- reinstall through PackageInstaller sessions from verified copies
@@ -197,7 +209,9 @@ printf 'installer=org.example.store\n' > "$APEX_COORD_DIR/context"; write_fail=0
 
 # ---- per-namespace undo: views without the APEX are skipped, init is journaled
 APEX_TXN="$tmp/degoogle-txn.x"
-printf 'stage_dev=254:74\nstock_apk_id=1:2:3\nstock_xml_id=1:3:4\n' > "$APEX_COORD_DIR/context"
+printf 'stage_dev=254:74\nstock_apk_id=1:2:3\nstock_xml_id=1:3:4\nid_boot=b1\n' > "$APEX_COORD_DIR/context"
+readlink() { if [ "$1" = /proc/self/ns/mnt ]; then echo 'mnt:[5]'; else command readlink "$@"; fi; }
+export APEX_EXPECT_NS='mnt:[5]'; cur_boot=b1
 APEX_GMS_TARGET="$tmp/absent.apk"; APEX_XML_TARGET="$tmp/absent.xml"
 apex_ns_undo_one() { echo "undo $2" >> "$calls"; }
 apex_txn_undo() { echo "journal $2" >> "$calls"; }
@@ -207,7 +221,18 @@ touch "$APEX_GMS_TARGET"; apex_platform_undo_here other; grep -qx "undo $APEX_GM
 apex_txn_row() { [ "$1" = "$APEX_GMS_TARGET" ] && echo '1 254:74 /adb/x ro'; return 0; }
 : > "$calls"; apex_platform_undo_here init
 grep -qx "journal $APEX_GMS_TARGET" "$calls" && grep -qx "undo $APEX_XML_TARGET" "$calls"; ok
+APEX_EXPECT_NS='mnt:[6]'; : > "$calls"; reject apex_platform_undo_here other; [ ! -s "$calls" ]; APEX_EXPECT_NS='mnt:[5]'; ok
+# After a full reboot st_dev identities are not comparable: no row is
+# required and no identity comparison or journal write happens.
+cur_boot=b9; apex_txn_row() { echo ""; }
+: > "$calls"; apex_platform_undo_here init; [ ! -s "$calls" ]; ok
+apex_txn_row() { [ "$1" = "$APEX_GMS_TARGET" ] && echo '1 254:74 /adb/x ro'; return 0; }
+reject apex_platform_undo_here init; cur_boot=b1; ok
 apex_txn_row() { return 1; }; reject apex_platform_undo_here other; ok
+# rows/pins report only after proving the entered namespace
+printf '30 1 0:4 mnt:[9] /dev/p rw - nsfs nsfs rw\n40 1 254:74 /adb/x %s ro - f2fs d rw\n' "$APEX_GMS_TARGET" > "$tmp/mi"
+[ "$(APEX_TXN_MOUNTINFO="$tmp/mi" apex_platform_rows_here | tr '\n' ';')" = '1;pin mnt:[9];' ]; ok
+APEX_EXPECT_NS='mnt:[6]'; reject apex_platform_rows_here; APEX_EXPECT_NS='mnt:[5]'; ok
 
 # ---- GSF/Store identity survives a framework restart (object hash ignored)
 APEX_COORD_DIR="$tmp/coord"
@@ -223,10 +248,20 @@ apex_platform_others_unchanged; ok
 other_sig=beef; reject apex_platform_others_unchanged; ok
 
 # ---- account evidence is recorded, never silently ignored
-printf 'accounts=2\n' > "$APEX_COORD_DIR/context"; : > "$APEX_COORD_DIR/events"
-dumpsys() { [ "$1" = account ] && printf '  Account {name=a, type=com.google}\n  Account {name=b, type=%s}\n' "$acct_type"; }
-acct_type=com.google; apex_platform_accounts_ok; [ ! -s "$APEX_COORD_DIR/events" ]; ok
-acct_type=com.example; reject apex_platform_accounts_ok; grep -qx 'ACCOUNTS_CHANGED expected=2 observed=1' "$APEX_COORD_DIR/events"; ok
+dump_ok=1; acct_type=com.google
+dumpsys() {
+    [ "$1" = account ] || return 1
+    [ "$dump_ok" = 1 ] || return 1
+    printf 'User UserInfo{0:Owner:c13}:\n  Accounts: 2\n    Account {name=a, type=com.google}\n    Account {name=b, type=%s}\n' "$acct_type"
+}
+base="$(apex_platform_accounts)"; case "$base" in 2:*) ;; *) exit 1;; esac; ok
+printf 'accounts=%s\n' "$base" > "$APEX_COORD_DIR/context"; : > "$APEX_COORD_DIR/events"
+apex_platform_accounts_ok; [ ! -s "$APEX_COORD_DIR/events" ]; ok
+acct_type=com.example; reject apex_platform_accounts_ok; grep -q '^ACCOUNTS_CHANGED expected=2:' "$APEX_COORD_DIR/events"; ok
+acct_type=com.google; dump_ok=0; : > "$APEX_COORD_DIR/events"; reject apex_platform_accounts_ok
+grep -qx ACCOUNTS_UNREADABLE "$APEX_COORD_DIR/events"; reject apex_platform_accounts; dump_ok=1; ok
+# A dump without the owner header (partial output) is not a count of zero.
+dumpsys() { printf '  Accounts: 0\n'; }; reject apex_platform_accounts; [ ! -e "$APEX_COORD_DIR/.accounts" ]; ok
 
 # ---- data return: never-moved class must still be the live stock directory
 APEX_CE_VAULT="$tmp/cevault"; APEX_DE_VAULT="$tmp/devault"; mkdir -p "$APEX_CE_VAULT" "$APEX_DE_VAULT"

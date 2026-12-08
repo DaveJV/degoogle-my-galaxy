@@ -74,4 +74,19 @@ class ApexTransactionStatusTest {
         assertNull(ApexTransactionStatus.parse("APEX_TXN=PRESENT\nAPEX_ACTION=RESTORE_REQUIRED\n"))
         assertNull(ApexTransactionStatus.parse("APEX_WORKER_SCHEMA=2\nAPEX_TXN=NONE\n"))
     }
+
+    @Test
+    fun `phase and action must be a pair the worker can report`() {
+        assertEquals(ApexAction.BLOCKED, ApexTransactionStatus.parse(present("RESTORED", "RESTORE_REQUIRED"))!!.action)
+        assertEquals(ApexAction.BLOCKED, ApexTransactionStatus.parse(present("RESTORE_INSTALLING", "RESTORE_OPTIONAL"))!!.action)
+        assertEquals(ApexAction.BLOCKED, ApexTransactionStatus.parse(present("FUTURE_PHASE", "RESTORE_REQUIRED"))!!.action)
+        assertEquals(ApexAction.RESTORE_REQUIRED, ApexTransactionStatus.parse(present("ABORT_STARTING", "RESTORE_REQUIRED"))!!.action)
+        assertEquals(ApexAction.NONE, ApexTransactionStatus.parse(present("RESTORED", "NONE"))!!.action)
+    }
+
+    @Test
+    fun `unavailable worker hides legacy actions and offers nothing`() {
+        assertTrue(ApexTransactionStatus.UNAVAILABLE.supersedesLegacyActions)
+        assertFalse(ApexTransactionStatus.UNAVAILABLE.offersRestore)
+    }
 }

@@ -45,66 +45,89 @@ mv "$APEX_COORD_DIR/phase" "$tmp/p"; mkdir "$APEX_COORD_DIR/phase"
 [ "$(st APEX_TXN)" = CORRUPT ] && [ "$(st APEX_ACTION)" = BLOCKED ]; ok
 rmdir "$APEX_COORD_DIR/phase"; mv "$tmp/p" "$APEX_COORD_DIR/phase"
 
-# ---- lock: live holder blocks, dead/reused PID or old boot is stale
-mkdir "$APEX_COORD_DIR/lock"; echo "4242 900 $cur_boot" > "$APEX_COORD_DIR/lock/owner"
+# ---- lock: kernel-held flock on a file outside the transaction directory.
+# The host has no flock(1); the fake models one exclusive holder.
+APEX_LOCK_FILE="$tmp/apex.lock"; holder="$tmp/holder"; rm -f "$holder"
+flock() {
+    [ "$1" = -n ] || return 2
+    if [ -e "$holder" ]; then return 1; fi
+    [ "${claim:-1}" = 1 ] && : > "$holder"
+    return 0
+}
+claim=0
+[ "$(st APEX_RUNNING)" = 0 ]; [ ! -e "$holder" ]; ok
+: > "$holder"
 [ "$(st APEX_ACTION)" = WAIT ] && [ "$(st APEX_RUNNING)" = 1 ]; ok
-APEX_SELF_PID=5555; reject apex_worker_lock; ok
-echo "4242 899 $cur_boot" > "$APEX_COORD_DIR/lock/owner"; apex_worker_lock
-[ "$(cat "$APEX_COORD_DIR/lock/owner")" = "5555 901 $cur_boot" ]; ok
-APEX_SELF_PID=4242; apex_worker_unlock; [ -d "$APEX_COORD_DIR/lock" ]; ok
-APEX_SELF_PID=5555; apex_worker_unlock; [ ! -e "$APEX_COORD_DIR/lock" ]; ok
-mkdir "$APEX_COORD_DIR/lock"; echo "4242 900 cccccccc-cccc-cccc-cccc-cccccccccccc" > "$APEX_COORD_DIR/lock/owner"
-apex_worker_lock; apex_worker_unlock; ok
+APEX_SELF_PID=5555; APEX_LOCK_TRIES=2; reject apex_worker_lock; ok
+rm -f "$holder"; claim=1; apex_worker_lock; [ -e "$holder" ]
+[ "$(cat "$APEX_COORD_DIR/owner")" = "5555 901" ]; ok
+apex_worker_unlock; rm -f "$holder"; claim=0
+rm -f "$APEX_LOCK_FILE"; [ "$(st APEX_RUNNING)" = 0 ] && [ ! -e "$APEX_LOCK_FILE" ]; ok
 
 # ---- command gating
 rc=0; apex_worker_main activate /data/adb/x /data/adb/y /data/adb/z 2>/dev/null || rc=$?; [ "$rc" = 2 ]; ok
 rc=0; apex_worker_main activate --supervised-gms-only-test a b 2>/dev/null || rc=$?; [ "$rc" = 2 ]; ok
-rc=0; apex_worker_main _hash /etc/passwd || rc=$?; [ "$rc" = 2 ]; ok
+rc=0; APEX_EXPECT_NS= apex_worker_main _hash "$APEX_GMS_TARGET" 2>/dev/null || rc=$?; [ "$rc" != 0 ]; ok
 rc=0; apex_worker_main bogus 2>/dev/null || rc=$?; [ "$rc" = 2 ]; ok
 uid=1000; reject apex_worker_launch restore "$tmp/worker.sh" 2>/dev/null; uid=0; ok
 fp=other; reject apex_worker_launch restore "$tmp/worker.sh" 2>/dev/null; fp="$APEX_FINGERPRINT"; ok
-mkdir "$APEX_COORD_DIR/lock"; echo "4242 900 $cur_boot" > "$APEX_COORD_DIR/lock/owner"
-reject apex_worker_launch restore "$tmp/worker.sh" 2>/dev/null; ok
-rm "$APEX_COORD_DIR/lock/owner"; rmdir "$APEX_COORD_DIR/lock"
+: > "$APEX_LOCK_FILE"; : > "$holder"
+reject apex_worker_launch restore "$tmp/worker.sh" 2>/dev/null; rm -f "$holder"; ok
 launched=""; setsid() { launched="$*"; }
 apex_worker_launch restore "$tmp/worker.sh" >/dev/null
 [ "$launched" = "sh $APEX_COORD_DIR/worker.sh _supervise restore" ] && cmp -s "$tmp/worker.sh" "$APEX_COORD_DIR/worker.sh"; ok
 
-# ---- watchdog: one journal-driven recovery when the supervisor vanished
+# ---- watchdog: one journal-driven recovery once the lock is free
 calls="$tmp/calls"; : > "$calls"
-apex_worker_supervise() { echo "supervise $1" >> "$calls"; }
+apex_worker_supervise() { echo "supervise $1 tries=${APEX_LOCK_TRIES:-}" >> "$calls"; return "${sup_rc:-0}"; }
 kill() { echo "kill $*" >> "$calls"; }
-echo ACTIVE > "$APEX_COORD_DIR/phase"; apex_worker_watchdog 4242; [ ! -s "$calls" ]; ok
-echo RESTORE_UNBINDING > "$APEX_COORD_DIR/phase"; apex_worker_watchdog 4242
-[ "$(cat "$calls")" = 'supervise watchdog-recover' ]; ok
-# Live supervisor holding the framework stopped past the deadline is signalled.
-: > "$calls"; mkdir "$APEX_COORD_DIR/lock"; echo "4242 900 $cur_boot" > "$APEX_COORD_DIR/lock/owner"
-zygote=stopped; APEX_STOP_DEADLINE=-1
-apex_worker_lock_alive() { [ ! -s "$calls" ]; }
-apex_worker_watchdog 4242
-head -1 "$calls" | grep -qx 'kill -TERM 4242' && tail -1 "$calls" | grep -qx 'supervise watchdog-recover'; ok
-rm "$APEX_COORD_DIR/lock/owner"; rmdir "$APEX_COORD_DIR/lock"
+echo ACTIVE > "$APEX_COORD_DIR/phase"; apex_worker_watchdog 4242 900; [ ! -s "$calls" ]; ok
+echo RESTORE_UNBINDING > "$APEX_COORD_DIR/phase"; apex_worker_watchdog 4242 900
+[ "$(cat "$calls")" = 'supervise watchdog-recover tries=1' ]; ok
+# Losing the takeover race keeps watching instead of running twice.
+: > "$calls"
+apex_worker_lock_alive() { return 1; }
+apex_worker_supervise() { echo "supervise $1" >> "$calls"; echo RESTORED > "$APEX_COORD_DIR/phase"; return 3; }
+apex_worker_watchdog 4242 900; [ "$(grep -c supervise "$calls")" = 1 ]; ok
+apex_worker_supervise() { echo "supervise $1 tries=${APEX_LOCK_TRIES:-}" >> "$calls"; return 0; }
+echo RESTORE_UNBINDING > "$APEX_COORD_DIR/phase"
+# A live supervisor holding Android stopped past the deadline is signalled once,
+# and only if the PID still has the recorded start time.
+: > "$calls"; zygote=stopped; APEX_STOP_DEADLINE=-1
+apex_worker_lock_alive() { [ "$(grep -c kill "$calls")" -lt 1 ] || [ ! -e "$tmp/released" ]; }
+date() { touch "$tmp/released"; echo 100; }
+apex_worker_watchdog 4242 900
+head -1 "$calls" | grep -qx 'kill -TERM 4242' && tail -1 "$calls" | grep -q '^supervise watchdog-recover'; ok
+rm -f "$tmp/released"; : > "$calls"
+apex_worker_lock_alive() { [ ! -e "$tmp/released" ]; }
+date() { [ -e "$tmp/tick" ] && touch "$tmp/released"; touch "$tmp/tick"; echo 100; }
+apex_worker_watchdog 4242 777
+! grep -q '^kill' "$calls" && grep -q '^supervise' "$calls"; ok
+rm -f "$tmp/released" "$tmp/tick"
 
-# ---- discard only a never-started transaction with empty vaults
+# ---- discard only a never-started transaction with empty vaults, under the lock
 . "$tmp/worker.sh"
 apex_data_private() { [ -d "$1" ] && [ ! -L "$1" ]; }
 apex_artifact_boot_id() { echo "$cur_boot"; }
+claim=1; rm -f "$holder"
 d="$tmp/discard"; APEX_COORD_DIR="$d/coord"; APEX_WORKER="$APEX_COORD_DIR/worker.sh"
 mkdir -p "$APEX_COORD_DIR/bin" "$d/code" "$d/ce" "$d/de" "$d/txn"
 touch "$d/txn/GmsCore.apk" "$d/txn/permissions.xml" "$APEX_COORD_DIR/context" "$APEX_COORD_DIR/paths"
 apex_platform_load() {
     APEX_CODE_VAULT="$d/code"; APEX_CE_VAULT="$d/ce"; APEX_DE_VAULT="$d/de"; APEX_TXN="$d/txn"
 }
-apex_platform_in_ns() { echo 0; }
+apex_platform_init_rows() { echo 0; }
 removed="$tmp/removed"; : > "$removed"
 apex_worker_unstage() { echo "$APEX_STAGED" > "$removed"; }
+apex_worker_unlock() { rm -f "$holder"; }
 touch "$d/ce/com.google.android.gms"
-reject apex_worker_discard_unstarted; [ ! -s "$removed" ]; ok
+reject apex_worker_discard_unstarted; [ ! -s "$removed" ] && [ ! -e "$holder" ]; ok
 rm "$d/ce/com.google.android.gms"; echo PRESERVED > "$APEX_COORD_DIR/phase"
 reject apex_worker_discard_unstarted; [ ! -s "$removed" ]; ok
 rm "$APEX_COORD_DIR/phase"; touch "$d/txn/gms.journal"
 reject apex_worker_discard_unstarted; ok
-rm "$d/txn/gms.journal"
+rm "$d/txn/gms.journal"; : > "$holder"
+reject apex_worker_discard_unstarted; [ ! -s "$removed" ]; rm -f "$holder"; ok
 apex_worker_discard_unstarted || true
 grep -q "$d/txn" "$removed" && grep -q "$APEX_COORD_DIR" "$removed"; ok
 

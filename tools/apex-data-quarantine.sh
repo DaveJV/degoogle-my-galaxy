@@ -6,7 +6,7 @@ apex_data_quarantine()
 {
     local cls="$1" slot="$2" owner="$3" policy="$4" rename="$5" vault="$6" journal="$7" guard="$8"
     local pkg=com.google.android.gms src parent stock dst record saved identity state loc p1 p2
-    case "$slot" in microg|stock) ;; *) return 1;; esac
+    case "$slot" in microg|stock|microg.[1-9]|stock.[1-9]) ;; *) return 1;; esac
     src="$(apex_data_plan_path "$cls" 0 "$pkg")" || return 1
     parent="$(apex_data_vault_parent "$cls" 0)" || return 1
     case "$vault" in "$parent"/degoogle-apex.*) ;; *) return 1;; esac

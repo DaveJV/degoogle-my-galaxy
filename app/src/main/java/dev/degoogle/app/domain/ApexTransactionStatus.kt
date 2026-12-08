@@ -55,7 +55,27 @@ data class ApexTransactionStatus(
             nativeLibsUnavailable = false,
         )
 
-        private val PHASE = Regex("^[A-Z_]{3,32}$")
+        private val RESTING = setOf("NEW", "ABORTED", "RESTORED")
+        private val INTERRUPTED = setOf(
+            "PREPARED", "QUIESCING", "QUIESCED", "PRESERVING", "PRESERVED", "BINDING", "BOUND",
+            "STARTING", "ABORTING", "ABORT_STARTING", "REBOOTED",
+            "RESTORE_QUIESCING", "RESTORE_UNBINDING", "RESTORE_FACTORY_START", "RESTORE_INSTALLING",
+            "RESTORE_STOCK_VERIFIED", "RESTORE_DATA_QUIESCING", "RESTORE_DATA_RETURNING",
+            "RESTORE_FINAL_START",
+        )
+        private val KNOWN = RESTING + INTERRUPTED + "ACTIVE"
+
+        /** Only phase/action pairs the worker can legitimately report. */
+        private fun consistent(phase: String, action: ApexAction): Boolean = when (action) {
+            ApexAction.NONE -> phase in RESTING
+            ApexAction.RESTORE_OPTIONAL -> phase == "ACTIVE"
+            ApexAction.RESTORE_REQUIRED -> phase in INTERRUPTED
+            ApexAction.WAIT -> phase in KNOWN
+            ApexAction.BLOCKED -> true
+        }
+
+        /** Worker missing or unreadable: hide legacy actions and offer nothing. */
+        val UNAVAILABLE = NONE.copy(present = true, action = ApexAction.BLOCKED)
 
         fun parse(stdout: String): ApexTransactionStatus? {
             val values = stdout.lineSequence()
@@ -67,10 +87,10 @@ data class ApexTransactionStatus(
             return when (values["APEX_TXN"]) {
                 "NONE" -> NONE.copy(scopeSupported = scope)
                 "PRESENT" -> {
-                    val phase = values["APEX_PHASE"]?.takeIf(PHASE::matches)
+                    val phase = values["APEX_PHASE"]?.takeIf { it in KNOWN }
                     val action = values["APEX_ACTION"]
                         ?.let { raw -> ApexAction.entries.firstOrNull { it.name == raw } }
-                        ?.takeIf { phase != null }
+                        ?.takeIf { phase != null && consistent(phase, it) }
                         ?: ApexAction.BLOCKED
                     ApexTransactionStatus(
                         present = true,

@@ -42,6 +42,8 @@ apex_platform_bind() { event bind; }
 apex_platform_unbind() { event unbind; }
 apex_platform_cache() { event cache; }
 apex_platform_start() { { [ "$fenced" = 1 ] || [ "$cur_boot" != 11111111-1111-1111-1111-111111111111 ]; } && event start; }
+apex_platform_start_stock() { apex_platform_start; }
+apex_data_plan_path() { printf '%s/live-%s\n' "$tmp" "$1"; }
 apex_platform_verify_microg() { event verify_microg; }
 apex_platform_verify_factory() { event verify_factory; }
 apex_platform_reinstall() { event reinstall; }
@@ -174,8 +176,52 @@ printf 'PRESERVING\n' > "$APEX_COORD_DIR/phase"; apex_coord_set_epoch
 rc=0; apex_coord_recover || rc=$?
 [ "$rc" = 0 ] && [ "$(apex_coord_state)" = ABORTED ] && grep -qx raw_code_return "$log"
 
+# Interruption after the abort fence resumes with start and checks only.
+fixture abort_fenced; fenced=1
+printf 'ABORT_STARTING\n' > "$APEX_COORD_DIR/phase"; apex_coord_set_epoch
+rc=0; apex_coord_recover || rc=$?
+[ "$rc" = 0 ] && [ "$(apex_coord_state)" = ABORTED ]
+[ "$(cat "$log")" = "$(printf 'start\nverify_stock\nverify_return')" ]
+# Interruption between ABORT_STARTING and the fence writes the fence first.
+fixture abort_unfenced
+printf 'ABORT_STARTING\n' > "$APEX_COORD_DIR/phase"; apex_coord_set_epoch
+apex_coord_recover
+[ "$(head -1 "$log")" = fence ] && ! grep -qx raw_code_return "$log"
+# A failed abort start leaves ABORT_STARTING for a later retry.
+fixture abort_retry; fenced=1; fail_step=verify_stock
+printf 'ABORT_STARTING\n' > "$APEX_COORD_DIR/phase"; apex_coord_set_epoch
+rc=0; apex_coord_recover || rc=$?
+[ "$rc" = 2 ] && [ "$(apex_coord_state)" = ABORT_STARTING ]
+
+# Settling uses the original inode alone: a replacement recreated at the
+# live path after a reboot never hides where the original is.
+fixture settle
+live="$tmp/settle-live"; APEX_CE_VAULT="$tmp/settle-ce"; APEX_DE_VAULT="$tmp/settle-de"
+mkdir -p "$live" "$APEX_CE_VAULT/com.google.android.gms" "$APEX_DE_VAULT"
+apex_data_plan_path() { printf '%s/%s\n' "$live" "$1"; }
+mkdir "$live/ce"
+id_vault="$(apex_data_identity "$APEX_CE_VAULT/com.google.android.gms")"
+printf 'schema=1\nstate=MOVE_INTENT\nsource=%s\nvault=%s\nidentity=%s\n' "$live/ce" "$APEX_CE_VAULT/com.google.android.gms" "$id_vault" > "$APEX_COORD_DIR/ce.com.google.android.gms"
+apex_coord_settle
+[ "$(sed -n 's/^state=//p' "$APEX_COORD_DIR/ce.com.google.android.gms")" = PRESERVED ]
+printf 'schema=1\nstate=MOVE_INTENT\nsource=%s\nvault=%s\nidentity=%s\n' "$live/ce" "$APEX_CE_VAULT/com.google.android.gms" "0:0:0:0:0" > "$APEX_COORD_DIR/ce.com.google.android.gms"
+reject apex_coord_settle
+
+# A recreated replacement after an earlier quarantine goes to a new slot.
+fixture overflow
+mkdir -p "$live/ce"
+printf 'schema=1\nstate=PRESERVED\nsource=x\nvault=y\nidentity=z\n' > "$APEX_COORD_DIR/ce.com.google.android.gms.stock"
+apex_coord_quarantine_class ce stock "$APEX_CE_VAULT"
+grep -qx quarantine_stock.1.ce "$log"
+printf 'schema=1\nstate=PRESERVED\nsource=x\nvault=y\nidentity=z\n' > "$APEX_COORD_DIR/ce.com.google.android.gms.stock.1"
+: > "$log"; apex_coord_quarantine_class ce stock "$APEX_CE_VAULT"
+grep -qx quarantine_stock.2.ce "$log"
+rmdir "$live/ce"; : > "$log"; apex_coord_quarantine_class ce stock "$APEX_CE_VAULT"
+grep -qx quarantine_stock.ce "$log"
+APEX_CE_VAULT=mock; APEX_DE_VAULT=mock
+
 fixture illegal
 reject apex_coord_transition NEW REBOOTED
 printf 'RESTORED\n' > "$APEX_COORD_DIR/phase"
 reject apex_coord_transition RESTORED REBOOTED
-echo 'PASS: activation, pre-start rollback, post-start stock reinstall, resume, reboot reconciliation, recovery gate and preflight refusal'
+echo 'PASS: activation, pre-start rollback, post-start stock reinstall, resume, reboot reconciliation, fenced abort resume, inode settling, quarantine slots, recovery gate and preflight refusal'

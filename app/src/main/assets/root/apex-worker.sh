@@ -280,7 +280,7 @@ apex_data_quarantine()
 {
     local cls="$1" slot="$2" owner="$3" policy="$4" rename="$5" vault="$6" journal="$7" guard="$8"
     local pkg=com.google.android.gms src parent stock dst record saved identity state loc p1 p2
-    case "$slot" in microg|stock) ;; *) return 1;; esac
+    case "$slot" in microg|stock|microg.[1-9]|stock.[1-9]) ;; *) return 1;; esac
     src="$(apex_data_plan_path "$cls" 0 "$pkg")" || return 1
     parent="$(apex_data_vault_parent "$cls" 0)" || return 1
     case "$vault" in "$parent"/degoogle-apex.*) ;; *) return 1;; esac
@@ -1045,23 +1045,28 @@ apex_ns_undo_one()
 }
 
 # Every reachable mount namespace once, as "<mnt:[id]> <nsenter path>":
-# task namespaces (all threads) and namespaces pinned only by open
-# descriptors. An nsfs mount pinning a namespace that no task or descriptor
-# reaches cannot be entered safely, so the whole inventory fails.
+# task namespaces (all threads) and namespaces pinned only by an open
+# descriptor in any thread's descriptor table. A task that still exists but
+# cannot be read fails the inventory. An nsfs mount pinning a namespace that
+# no task or descriptor reaches cannot be entered safely, so it fails too.
 apex_ns_inventory()
 {
     local proc="${APEX_PROC:-/proc}" p t fd ns seen=" " out="" pinned root
     for p in "$proc"/[0-9]*; do
         [ -d "$p" ] || continue
         for t in "$p"/task/[0-9]*; do
-            ns="$(readlink "$t/ns/mnt" 2>/dev/null)" || continue
-            case "$ns" in mnt:\[[0-9]*\]) ;; *) continue;; esac
-            case "$seen" in *" $ns "*) continue;; esac
-            seen="$seen$ns "
-            out="$out$ns $t/ns/mnt
-"
+            if ! ns="$(readlink "$t/ns/mnt" 2>/dev/null)"; then
+                [ ! -d "$t" ] || return 1
+                continue
+            fi
+            case "$ns" in mnt:\[[0-9]*\]) ;; *) return 1;; esac
+            case "$seen" in *" $ns "*) ;; *)
+                seen="$seen$ns "
+                out="$out$ns $t/ns/mnt
+";;
+            esac
         done
-        for fd in "$p"/fd/*; do
+        for fd in "$p"/fd/* "$p"/task/[0-9]*/fd/*; do
             ns="$(readlink "$fd" 2>/dev/null)" || continue
             case "$ns" in mnt:\[[0-9]*\]) ;; *) continue;; esac
             case "$seen" in *" $ns "*) continue;; esac
@@ -1120,6 +1125,7 @@ apex_coord_transition()
         RESTORE_FACTORY_START:RESTORE_INSTALLING|RESTORE_INSTALLING:RESTORE_STOCK_VERIFIED|\
         RESTORE_STOCK_VERIFIED:RESTORE_DATA_QUIESCING|RESTORE_DATA_QUIESCING:RESTORE_DATA_RETURNING|\
         RESTORE_DATA_RETURNING:RESTORE_FINAL_START|RESTORE_FINAL_START:RESTORED|\
+        ABORTING:ABORT_STARTING|ABORT_STARTING:ABORTED|\
         PREPARED:ABORTED|REBOOTED:ABORTED|REBOOTED:RESTORE_QUIESCING|\
         REBOOTED:RESTORE_FACTORY_START|REBOOTED:RESTORE_DATA_QUIESCING|\
         REBOOTED:RESTORE_FINAL_START) ;;
@@ -1149,24 +1155,35 @@ apex_coord_return_data()
         "$APEX_DE_VAULT" "$APEX_COORD_DIR" apex_platform_guard
 }
 
-# This path is valid only before any possible package scan. Never use it
-# once the durable start fence exists, even if start itself reported failure.
+# Raw returns are valid only before any possible package scan. ABORT_STARTING
+# is journaled before the fence, so an interruption after the fence resumes
+# with start and verification only, never with another raw return.
 apex_coord_abort()
 {
     local phase
     phase="$(apex_coord_state)" || return 2
-    if [ "$phase" != ABORTING ]; then
-        apex_coord_transition "$phase" ABORTING || return 2
-    fi
+    case "$phase" in
+        ABORT_STARTING) apex_coord_abort_finish; return $?;;
+        ABORTING) ;;
+        *) apex_coord_transition "$phase" ABORTING || return 2;;
+    esac
     apex_platform_quiesce && apex_platform_guard || return 2
     apex_artifact_before_start "$APEX_CODE_VAULT" || return 2
     apex_platform_unbind || return 2
     apex_coord_return_data || return 2
     apex_coord_return_code || return 2
     apex_platform_cache || return 2
-    apex_artifact_fence_start "$APEX_CODE_VAULT" || return 2
-    apex_platform_start && apex_platform_verify_stock && apex_platform_verify_return || return 2
-    apex_coord_transition ABORTING ABORTED || return 2
+    apex_coord_transition ABORTING ABORT_STARTING || return 2
+    apex_coord_abort_finish
+}
+
+apex_coord_abort_finish()
+{
+    if apex_artifact_before_start "$APEX_CODE_VAULT"; then
+        apex_artifact_fence_start "$APEX_CODE_VAULT" || return 2
+    fi
+    apex_platform_start_stock && apex_platform_verify_stock && apex_platform_verify_return || return 2
+    apex_coord_transition ABORT_STARTING ABORTED || return 2
     return 1
 }
 
@@ -1204,8 +1221,10 @@ apex_coord_activate()
     return 2
 }
 
-# Settle interrupted data intents from physical location. A rename either
-# happened or not; record the observed state before any further step.
+# Settle interrupted data intents by locating the original inode alone. A
+# rename either happened or not. After a reboot Android may have recreated a
+# replacement at the live path; that replacement is quarantined later and
+# never decides where the original is.
 apex_coord_settle()
 {
     local cls vault file state src dst identity loc
@@ -1220,11 +1239,33 @@ apex_coord_settle()
         dst="$vault/com.google.android.gms"
         identity="$(sed -n 's/^identity=//p' "$file")"
         [ "$(cat "$file")" = "$(printf 'schema=1\nstate=%s\nsource=%s\nvault=%s\nidentity=%s\n' "$state" "$src" "$dst" "$identity")" ] || return 1
-        loc="$(apex_data_location "$src" "$dst" "$identity")" || return 1
-        case "$loc" in
-            VAULT) apex_data_record "$file" PRESERVED "$src" "$dst" "$identity" || return 1;;
-            SOURCE) apex_data_record "$file" RETURNED "$src" "$dst" "$identity" || return 1;;
-        esac
+        [ -n "$identity" ] || return 1
+        if [ "$(apex_data_identity "$dst" 2>/dev/null)" = "$identity" ]; then
+            apex_data_record "$file" PRESERVED "$src" "$dst" "$identity" || return 1
+        elif [ "$(apex_data_identity "$src" 2>/dev/null)" = "$identity" ] && apex_data_absent "$dst"; then
+            apex_data_record "$file" RETURNED "$src" "$dst" "$identity" || return 1
+        else
+            return 1
+        fi
+    done
+}
+
+# Quarantine one class. A slot already holding an earlier replacement is
+# never reused: a later replacement (recreated after a reboot) goes to the
+# next free numbered slot.
+apex_coord_quarantine_class()
+{
+    local cls="$1" slot="$2" vault="$3" s="$2" i=0 rec src
+    src="$(apex_data_plan_path "$cls" 0 com.google.android.gms)" || return 1
+    while :; do
+        rec="$APEX_COORD_DIR/$cls.com.google.android.gms.$s"
+        if [ -f "$rec" ] && [ "$(sed -n 's/^state=//p' "$rec")" = PRESERVED ] && ! apex_data_absent "$src"; then
+            i=$((i+1)); [ "$i" -le 9 ] || return 1
+            s="$slot.$i"; continue
+        fi
+        apex_data_quarantine "$cls" "$s" "$APEX_UID" "$APEX_POLICY" "$APEX_RENAME" \
+            "$vault" "$APEX_COORD_DIR" apex_platform_guard
+        return $?
     done
 }
 
@@ -1242,8 +1283,7 @@ apex_coord_quarantine()
             continue
         fi
         [ "$(sed -n 's/^state=//p' "$file")" != RETURNED ] || continue
-        apex_data_quarantine "$cls" "$slot" "$APEX_UID" "$APEX_POLICY" "$APEX_RENAME" \
-            "$vault" "$APEX_COORD_DIR" apex_platform_guard || return 1
+        apex_coord_quarantine_class "$cls" "$slot" "$vault" || return 1
     done
 }
 
@@ -1277,7 +1317,7 @@ apex_coord_restore()
                 apex_platform_unbind && apex_platform_cache && apex_coord_quarantine microg || return 2
                 next=RESTORE_FACTORY_START;;
             RESTORE_FACTORY_START)
-                apex_platform_start && apex_platform_verify_factory || return 2
+                apex_platform_start_stock && apex_platform_verify_factory || return 2
                 next=RESTORE_INSTALLING;;
             RESTORE_INSTALLING)
                 apex_platform_reinstall && apex_platform_verify_stock || return 2
@@ -1291,7 +1331,7 @@ apex_coord_restore()
                 apex_coord_quarantine stock && apex_coord_return_data || return 2
                 next=RESTORE_FINAL_START;;
             RESTORE_FINAL_START)
-                apex_platform_start && apex_platform_verify_stock && apex_platform_verify_return || return 2
+                apex_platform_start_stock && apex_platform_verify_stock && apex_platform_verify_return || return 2
                 next=RESTORED;;
             *) return 2;;
         esac
@@ -1358,7 +1398,7 @@ apex_coord_reboot_resume()
     local from next
     from="$(cat "$APEX_COORD_DIR/rebooted-from")" || return 1
     case "$from" in
-        PREPARED|QUIESCING|QUIESCED|PRESERVING|PRESERVED|BINDING|BOUND|ABORTING)
+        PREPARED|QUIESCING|QUIESCED|PRESERVING|PRESERVED|BINDING|BOUND|ABORTING|ABORT_STARTING)
             if ! apex_coord_moved; then
                 apex_platform_verify_stock || return 1
                 apex_coord_transition REBOOTED ABORTED || return 1
@@ -1390,7 +1430,7 @@ apex_coord_recover()
     fi
     case "$phase" in
         PREPARED) apex_coord_transition PREPARED ABORTED || return 2;;
-        QUIESCING|QUIESCED|PRESERVING|PRESERVED|BINDING|BOUND|ABORTING)
+        QUIESCING|QUIESCED|PRESERVING|PRESERVED|BINDING|BOUND|ABORTING|ABORT_STARTING)
             rc=0; apex_coord_abort || rc=$?
             [ "$rc" = 1 ] || return 2;;
         ACTIVE) [ "${1:-}" = restore ] || return 0
@@ -1600,12 +1640,15 @@ apex_platform_bind_here()
 }
 
 # Undo inside one namespace. Init's namespace is journaled; other namespaces
-# use the read-only ownership check. A target without a row must already
-# expose the exact stock identity (for example after a full reboot).
+# use the read-only ownership check. Mount identities (st_dev) are only
+# comparable within the activation boot: after a full reboot every bind is
+# gone, so a row is a failure and stock content is checked by hash in init.
 apex_platform_undo_here()
 {
-    local kind="$1" dev root key target source stock row
+    local kind="$1" dev root key target source stock row same=1
+    apex_platform_entered_ok || return 1
     dev="$(apex_ctx stage_dev)" || return 1
+    [ "$(apex_artifact_boot_id)" = "$(apex_ctx id_boot)" ] || same=0
     for key in permissions gms; do
         case "$key" in
             gms) target="$APEX_GMS_TARGET"; source="$APEX_TXN/GmsCore.apk"; stock="$(apex_ctx stock_apk_id)";;
@@ -1614,7 +1657,9 @@ apex_platform_undo_here()
         [ -n "$stock" ] || return 1
         root="/adb/${APEX_TXN##*/}/${source##*/}"
         row="$(apex_txn_row "$target")" || return 1
-        if [ "$kind" = init ] && [ -n "$row" ]; then
+        if [ "$same" = 0 ]; then
+            [ -z "$row" ] || return 1
+        elif [ "$kind" = init ] && [ -n "$row" ]; then
             APEX_TXN_DIR="$APEX_TXN"; APEX_TXN_BOOT="$(apex_platform_epoch)" || return 1
             export APEX_TXN_DIR APEX_TXN_BOOT
             apex_txn_undo "$source" "$target" "$dev" "$root" "$stock" || return 1
@@ -1627,25 +1672,68 @@ apex_platform_undo_here()
     done
 }
 
-# Count rows for either target in one namespace. Prints a number.
+# Every subcommand run through nsenter first proves it is in the namespace
+# the inventory named; a reused PID or descriptor fails closed.
+apex_platform_entered_ok()
+{
+    [ -n "${APEX_EXPECT_NS:-}" ] && [ "$(readlink /proc/self/ns/mnt)" = "$APEX_EXPECT_NS" ]
+}
+
+# Rows for either target in this namespace, then any nsfs mount-namespace
+# pins visible here ("pin mnt:[id]").
 apex_platform_rows_here()
 {
-    awk -v a="$APEX_GMS_TARGET" -v b="$APEX_XML_TARGET" \
-        '$5==a || $5==b {n++} END {print n+0}' "${APEX_TXN_MOUNTINFO:-/proc/self/mountinfo}"
+    apex_platform_entered_ok || return 1
+    awk -v a="$APEX_GMS_TARGET" -v b="$APEX_XML_TARGET" '
+        $5==a || $5==b {n++}
+        { for (i=7;i<=NF && $i!="-";i++); if ($(i+1)=="nsfs" && $4 ~ /^mnt:\[[0-9]+\]$/) pins[$4]=1 }
+        END { print n+0; for (p in pins) print "pin " p }' "${APEX_TXN_MOUNTINFO:-/proc/self/mountinfo}"
 }
 
 # Run a worker subcommand inside the namespace referenced by an nsenter path.
 apex_platform_in_ns()
 {
-    local entry="$1"; shift
-    nsenter --mount="$entry" -- sh "$APEX_WORKER" "$@"
+    local entry="$1" ns="$2"; shift 2
+    APEX_EXPECT_NS="$ns" nsenter --mount="$entry" -- sh "$APEX_WORKER" "$@"
+}
+
+apex_platform_in_init()
+{
+    local ns
+    ns="$(readlink /proc/1/ns/mnt)" || return 1
+    apex_platform_in_ns /proc/1/ns/mnt "$ns" "$@"
+}
+
+apex_platform_init_rows()
+{
+    local out
+    out="$(apex_platform_in_init _ns-rows)" || return 1
+    printf '%s\n' "$out" | head -n 1
+}
+
+# Complete sweep: every reachable namespace has zero rows and every nsfs pin
+# seen from inside any of them is itself in the inventory.
+apex_platform_all_clear()
+{
+    local inv ns entry out pin
+    inv="$(apex_ns_inventory)" || return 1
+    while IFS=' ' read -r ns entry; do
+        [ -n "$ns" ] || continue
+        out="$(apex_platform_in_ns "$entry" "$ns" _ns-rows)" || return 1
+        [ "$(printf '%s\n' "$out" | head -n 1)" = 0 ] || return 1
+        for pin in $(printf '%s\n' "$out" | sed -n 's/^pin //p'); do
+            printf '%s\n' "$inv" | grep -Fq "$pin " || return 1
+        done
+    done <<EOF
+$inv
+EOF
 }
 
 # Namespace-aware removal. Non-init namespaces first, init last, then a fresh
-# inventory must show zero rows everywhere. Unreachable pinned namespaces fail.
+# complete sweep must show zero rows everywhere.
 apex_platform_unbind()
 {
-    local inv init line ns entry rows round=0
+    local inv init ns entry round=0
     apex_platform_guard || return 1
     init="$(readlink /proc/1/ns/mnt)" || return 1
     while [ "$round" -lt 2 ]; do
@@ -1653,45 +1741,46 @@ apex_platform_unbind()
         inv="$(apex_ns_inventory)" || return 1
         while IFS=' ' read -r ns entry; do
             [ -n "$ns" ] && [ "$ns" != "$init" ] || continue
-            apex_platform_in_ns "$entry" _ns-undo || return 1
+            apex_platform_in_ns "$entry" "$ns" _ns-undo || return 1
         done <<EOF
 $inv
 EOF
-        apex_platform_in_ns /proc/1/ns/mnt _init-undo || return 1
+        apex_platform_in_init _init-undo || return 1
     done
-    apex_platform_guard || return 1
-    inv="$(apex_ns_inventory)" || return 1
-    while IFS=' ' read -r ns entry; do
-        [ -n "$ns" ] || continue
-        rows="$(apex_platform_in_ns "$entry" _ns-rows)" || return 1
-        [ "$rows" = 0 ] || return 1
-    done <<EOF
-$inv
-EOF
+    apex_platform_guard && apex_platform_all_clear
 }
 
 apex_platform_bind()
 {
     apex_platform_guard || return 1
-    apex_platform_in_ns /proc/1/ns/mnt _init-bind || return 1
+    apex_platform_in_init _init-bind || return 1
     apex_platform_guard
+}
+
+# Start stock Android. If the framework is stopped, a complete sweep must
+# first prove no bind survives anywhere.
+apex_platform_start_stock()
+{
+    if apex_platform_stopped; then
+        apex_platform_all_clear || return 1
+    fi
+    apex_platform_start
 }
 
 # ---------------------------------------------------------------- cache
 
 # While any bind row exists the stock GMS parser-cache entry must be the exact
-# pre-activation bytes. With no binds, a non-stock entry is moved aside (never
-# deleted) so the next scan reparses the genuine stock APK; absence is safe.
+# pre-activation bytes. A non-stock entry is moved aside (never deleted) only
+# with the framework stopped and a complete sweep showing no binds; absence
+# is safe because the next scan reparses the genuine stock APK.
 apex_platform_cache()
 {
-    local expected file current rows
+    local expected file current
     expected="$(cat "$APEX_COORD_DIR/cache.expected")" || return 1
     if apex_stock_cache_verify "$APEX_CACHE_ROOT" "$APEX_BACKING" "$expected"; then
         return 0
     fi
-    rows="$(apex_platform_in_ns /proc/1/ns/mnt _ns-rows)" || return 1
-    [ "$rows" = 0 ] || return 1
-    apex_platform_guard || return 1
+    apex_platform_guard && apex_platform_all_clear || return 1
     current="$(apex_cache_plan "$APEX_CACHE_ROOT")" || return 1
     current="$(printf '%s\n' "$current" | grep '/PrebuiltGmsCoreVic@362204000-' || true)"
     [ -n "$current" ] || return 0
@@ -1773,18 +1862,25 @@ apex_platform_identity_lines()
 apex_platform_accounts_ok()
 {
     local now
-    now="$(apex_platform_account_count)" || return 1
+    now="$(apex_platform_accounts)" || {
+        printf 'ACCOUNTS_UNREADABLE\n' >> "$APEX_COORD_DIR/events"; return 1; }
     [ "$now" = "$(apex_ctx accounts)" ] && return 0
     printf 'ACCOUNTS_CHANGED expected=%s observed=%s\n' "$(apex_ctx accounts)" "$now" >> "$APEX_COORD_DIR/events"
     return 1
 }
 
-apex_platform_account_count()
+# "<count>:<sha256>" of the sorted Google account (name,type) entries from a
+# complete, successful owner-only dump. Only the hash is stored.
+apex_platform_accounts()
 {
-    local n
-    n="$(timeout 30 dumpsys account | grep -c 'type=com[.]google}')" || n=0
-    case "$n" in ''|*[!0-9]*) return 1;; esac
-    printf '%s\n' "$n"
+    local f="$APEX_COORD_DIR/.accounts" list n
+    if ! timeout 30 dumpsys account > "$f" 2>/dev/null; then rm -f "$f"; return 1; fi
+    [ "$(grep -c '^User UserInfo{' "$f")" = 1 ] && grep -q '^User UserInfo{0:' "$f" &&
+        grep -Eq '^[[:space:]]+Accounts: [0-9]+$' "$f" || { rm -f "$f"; return 1; }
+    list="$(grep -o 'Account {name=[^}]*, type=com[.]google}' "$f" | LC_ALL=C sort -u)"
+    rm -f "$f"
+    if [ -z "$list" ]; then n=0; else n="$(printf '%s\n' "$list" | wc -l | tr -d ' ')"; fi
+    printf '%s:%s\n' "$n" "$(printf '%s\n' "$list" | sha256sum | cut -d' ' -f1)"
 }
 
 # Store and GSF must keep their exact code/signature identity.
@@ -1806,22 +1902,27 @@ apex_platform_verify_microg()
     apex_platform_same_boot || return 1
     apex_platform_dump "$APEX_GMS" "$d/dump.microg" || return 1
     apex_platform_microg_identity "$d/dump.microg" "$(apex_ctx stock_sig)" || return 1
-    [ "$(apex_platform_in_ns /proc/1/ns/mnt _hash "$APEX_GMS_TARGET")" = "$APEX_MICROG_SHA" ] || return 1
+    [ "$(apex_platform_in_init _hash "$APEX_GMS_TARGET")" = "$APEX_MICROG_SHA" ] || return 1
     timeout 30 logcat -d -b all -t "$(cat "$d/start.time")" > "$d/log.microg" 2>/dev/null || return 1
     apex_platform_log_check "$d/log.microg" || return 1
     apex_platform_accounts_ok || return 1
     apex_platform_others_unchanged
 }
 
+# No bind in init and both APEX targets expose the exact stock bytes.
+apex_platform_stock_targets_ok()
+{
+    [ "$(apex_platform_init_rows)" = 0 ] &&
+        [ "$(apex_platform_in_init _hash "$APEX_GMS_TARGET")" = "$(apex_ctx stock_apk_sha)" ] &&
+        [ "$(apex_platform_in_init _hash "$APEX_XML_TARGET")" = "$APEX_XML_STOCK_SHA" ]
+}
+
 apex_platform_verify_factory()
 {
     local d="$APEX_COORD_DIR" raw paths
-    [ "$(apex_platform_in_ns /proc/1/ns/mnt _ns-rows)" = 0 ] || return 1
+    apex_platform_stock_targets_ok || return 1
     apex_platform_dump "$APEX_GMS" "$d/dump.factory" || return 1
-    if apex_platform_factory_identity "$d/dump.factory"; then
-        [ "$(apex_platform_in_ns /proc/1/ns/mnt _hash "$APEX_GMS_TARGET")" = "$(apex_ctx stock_apk_sha)" ]
-        return $?
-    fi
+    apex_platform_factory_identity "$d/dump.factory" && return 0
     # The verified stock update is also acceptable (nothing was moved).
     raw="$(timeout 20 pm path "$APEX_GMS")" || return 1
     paths="$(apex_pkg_paths "$APEX_GMS" "$raw")" || return 1
@@ -1832,7 +1933,7 @@ apex_platform_verify_factory()
 apex_platform_verify_stock()
 {
     local d="$APEX_COORD_DIR" raw paths
-    [ "$(apex_platform_in_ns /proc/1/ns/mnt _ns-rows)" = 0 ] || return 1
+    apex_platform_stock_targets_ok || return 1
     apex_platform_dump "$APEX_GMS" "$d/dump.stock" || return 1
     apex_stock_update_identity "$d/dump.stock" "$APEX_GMS_UID" "$(apex_ctx version)" || return 1
     raw="$(timeout 20 pm path "$APEX_GMS")" || return 1
@@ -1917,7 +2018,7 @@ apex_platform_preflight()
         [ "$(apex_txn_id "$APEX_XML_TARGET")" = "$(apex_ctx stock_xml_id)" ] || return 1
     [ "$(apex_pkg_hash "$APEX_TXN/GmsCore.apk")" = "$APEX_MICROG_SHA" ] &&
         [ "$(apex_pkg_hash "$APEX_TXN/permissions.xml")" = "$(apex_ctx xml_sha)" ] || return 1
-    [ "$(apex_platform_in_ns /proc/1/ns/mnt _ns-rows)" = 0 ] || return 1
+    [ "$(apex_platform_init_rows)" = 0 ] || return 1
     apex_platform_accounts_ok || return 1
     apex_platform_others_unchanged
 }
@@ -1964,37 +2065,38 @@ apex_worker_starttime()
     printf '%s\n' "$rest" | awk '{print $20}'
 }
 
-# Lock owner: "<pid> <starttime> <boot>". A holder from another boot or a
-# dead/reused PID is stale.
-apex_worker_lock_alive()
-{
-    local owner pid start boot
-    owner="$(cat "$APEX_COORD_DIR/lock/owner" 2>/dev/null)" || return 1
-    set -- $owner
-    [ "$#" = 3 ] || return 1
-    pid="$1"; start="$2"; boot="$3"
-    [ "$boot" = "$(apex_artifact_boot_id)" ] &&
-        [ "$(apex_worker_starttime "$pid")" = "$start" ]
-}
+# Kernel-held exclusive lock on fd 9, outside the transaction directory so
+# staging, discard, recovery and the watchdog share it. It is released only
+# when the holder and every child that inherited fd 9 have exited, so a dead
+# supervisor never leaves a stale lock and a reused PID cannot hold it.
+APEX_LOCK_FILE="${APEX_LOCK_FILE:-/data/adb/degoogle-apex.lock}"
 
 apex_worker_lock()
 {
-    local me="${APEX_SELF_PID:-$$}" start
-    start="$(apex_worker_starttime "$me")" || return 1
-    if ! mkdir "$APEX_COORD_DIR/lock" 2>/dev/null; then
-        ! apex_worker_lock_alive || return 1
-        rm -f "$APEX_COORD_DIR/lock/owner" && rmdir "$APEX_COORD_DIR/lock" || return 1
-        mkdir "$APEX_COORD_DIR/lock" || return 1
+    local n=0 me="${APEX_SELF_PID:-$$}"
+    (umask 077; : >> "$APEX_LOCK_FILE") || return 1
+    exec 9>>"$APEX_LOCK_FILE" || return 1
+    until flock -n 9; do
+        n=$((n+1))
+        if [ "$n" -ge "${APEX_LOCK_TRIES:-10}" ]; then exec 9>&-; return 1; fi
+        apex_sleep 1
+    done
+    if apex_data_private "$APEX_COORD_DIR"; then
+        printf '%s %s\n' "$me" "$(apex_worker_starttime "$me")" > "$APEX_COORD_DIR/owner"
     fi
-    printf '%s %s %s\n' "$me" "$start" "$(apex_artifact_boot_id)" > "$APEX_COORD_DIR/lock/owner"
+    return 0
 }
 
 apex_worker_unlock()
 {
-    local owner
-    owner="$(cat "$APEX_COORD_DIR/lock/owner" 2>/dev/null)" || return 0
-    [ "${owner%% *}" = "${APEX_SELF_PID:-$$}" ] || return 0
-    rm -f "$APEX_COORD_DIR/lock/owner"; rmdir "$APEX_COORD_DIR/lock"
+    exec 9>&-
+}
+
+# Read-only probe: true while any process holds the lock.
+apex_worker_lock_alive()
+{
+    [ -f "$APEX_LOCK_FILE" ] || return 1
+    ! ( exec 8>>"$APEX_LOCK_FILE" && flock -n 8 ) 2>/dev/null
 }
 
 apex_worker_result()
@@ -2046,6 +2148,7 @@ apex_worker_status()
 apex_worker_require_scope()
 {
     [ "$(id -u)" = 0 ] || { echo 'FAIL: root required' >&2; return 1; }
+    command -v flock >/dev/null 2>&1 || { echo 'FAIL: flock unavailable' >&2; return 1; }
     [ "$(getprop ro.build.fingerprint)" = "$APEX_FINGERPRINT" ] ||
         { echo 'FAIL: unvalidated firmware' >&2; return 1; }
 }
@@ -2080,18 +2183,20 @@ apex_worker_detach_from_app()
 
 apex_worker_supervise()
 {
-    local mode="$1" rc=0
+    local mode="$1" rc=0 me
     apex_worker_detach_from_app
     apex_worker_lock || { echo 'worker lock held' >&2; return 3; }
     trap 'apex_worker_unlock' EXIT
     trap 'exit 4' HUP INT TERM
+    me="${APEX_SELF_PID:-$$}"
     if ! apex_platform_load; then
         apex_worker_result BLOCKED:context
         return 2
     fi
     case "$mode" in
         activate|recover|restore)
-            setsid sh "$APEX_WORKER" _watchdog "${APEX_SELF_PID:-$$}" </dev/null >>"$APEX_COORD_DIR/worker.log" 2>&1 &;;
+            setsid sh "$APEX_WORKER" _watchdog "$me" "$(apex_worker_starttime "$me")" \
+                9>&- </dev/null >>"$APEX_COORD_DIR/worker.log" 2>&1 &;;
         watchdog-recover) ;;
         *) return 2;;
     esac
@@ -2108,12 +2213,15 @@ apex_worker_supervise()
     return "$rc"
 }
 
-# Independent of the app and the supervisor. If the supervisor disappears
-# while the journal is mid-transaction, or holds the framework stopped past
-# the deadline, run one journal-driven recovery and exit.
+# Independent of the app and the supervisor; never holds fd 9 itself until it
+# takes over. If the lock is free while the journal is mid-transaction, the
+# supervisor and all of its children are gone: run one journal-driven
+# recovery under the lock and exit. A supervisor that keeps the framework
+# stopped past the deadline is signalled once, by exact PID and start time.
 apex_worker_watchdog()
 {
-    local holder="$1" phase stopped_since="" now deadline="${APEX_STOP_DEADLINE:-900}"
+    local holder="$1" holder_start="$2" phase stopped_since="" now signalled=0 rc
+    local deadline="${APEX_STOP_DEADLINE:-900}"
     while :; do
         apex_sleep "${APEX_WATCH_INTERVAL:-5}"
         phase="$(apex_coord_state)" || return 1
@@ -2122,9 +2230,11 @@ apex_worker_watchdog()
             if [ "$(getprop init.svc.zygote)" = stopped ]; then
                 now="$(date +%s)"
                 [ -n "$stopped_since" ] || stopped_since="$now"
-                if [ $((now - stopped_since)) -gt "$deadline" ]; then
+                if [ "$signalled" = 0 ] && [ $((now - stopped_since)) -gt "$deadline" ] &&
+                    [ -n "$holder_start" ] && [ "$(apex_worker_starttime "$holder")" = "$holder_start" ]; then
                     printf 'WATCHDOG_DEADLINE %s\n' "$phase" >> "$APEX_COORD_DIR/events"
                     kill -TERM "$holder" 2>/dev/null
+                    signalled=1
                 fi
             else
                 stopped_since=""
@@ -2132,8 +2242,10 @@ apex_worker_watchdog()
             continue
         fi
         printf 'WATCHDOG_RECOVER %s\n' "$phase" >> "$APEX_COORD_DIR/events"
-        apex_worker_supervise watchdog-recover
-        return $?
+        rc=0; APEX_LOCK_TRIES=1 apex_worker_supervise watchdog-recover || rc=$?
+        # Lost the race to another worker: keep watching, never run twice.
+        [ "$rc" = 3 ] && continue
+        return "$rc"
     done
 }
 
@@ -2142,13 +2254,17 @@ apex_worker_watchdog()
 apex_worker_activate()
 {
     APEX_STAGED=""
+    apex_worker_require_scope || return 1
+    apex_worker_lock || { echo 'FAIL: worker lock held' >&2; return 1; }
     if apex_worker_stage "$@"; then
-        setsid sh "$APEX_WORKER" _supervise activate </dev/null >>"$APEX_COORD_DIR/worker.log" 2>&1 &
+        setsid sh "$APEX_WORKER" _supervise activate 9>&- </dev/null >>"$APEX_COORD_DIR/worker.log" 2>&1 &
+        apex_worker_unlock
         apex_worker_emit APEX_LAUNCHED activate
         echo "Supervisor started. Watch: sh $APEX_WORKER status ; log: $APEX_COORD_DIR/worker.log" >&2
         return 0
     fi
     apex_worker_unstage
+    apex_worker_unlock
     return 1
 }
 
@@ -2164,7 +2280,7 @@ apex_worker_unstage()
             "$APEX_COORD_DIR")
                 rm -f "$d"/bin/apex-fscrypt-policy "$d"/bin/apex-rename-noreplace "$d"/bin/apex-remount-ro
                 rmdir "$d/bin"
-                rm -f "$d"/context "$d"/paths "$d"/cache.expected "$d"/worker.sh "$d"/identity.*                     "$d"/dump.* "$d"/.worker.* "$d"/.others* "$d"/epoch "$d"/worker.log "$d"/result                     "$d"/events "$d"/start.time
+                rm -f "$d"/context "$d"/paths "$d"/cache.expected "$d"/worker.sh "$d"/identity.*                     "$d"/dump.* "$d"/.worker.* "$d"/.others* "$d"/epoch "$d"/worker.log "$d"/result                     "$d"/events "$d"/start.time "$d"/owner "$d"/.accounts
                 rmdir "$d";;
         esac
     done 2>/dev/null
@@ -2235,7 +2351,8 @@ apex_worker_stage()
         printf 'version=%s\n' "$(apex_worker_active_field "$dump" versionCode)"
         printf 'installer=%s\n' "$(apex_worker_installer "$dump")"
         printf 'stock_sig=%s\n' "$(apex_worker_signature "$dump")"
-        printf 'accounts=%s\n' "$(apex_platform_account_count)"
+        printf 'accounts=%s\n' "$(apex_platform_accounts)"
+        printf 'id_boot=%s\n' "$(apex_artifact_boot_id)"
         printf 'stock_apk_id=%s\nstock_apk_sha=%s\n' "$(apex_txn_id "$APEX_GMS_TARGET")" "$(apex_pkg_hash "$APEX_GMS_TARGET")"
         printf 'stock_xml_id=%s\nxml_sha=%s\n' "$(apex_txn_id "$APEX_XML_TARGET")" "$(apex_pkg_hash "$txn/permissions.xml")"
         printf 'stage_dev=%s\n' "$(apex_platform_devno "$txn/GmsCore.apk")"
@@ -2245,7 +2362,7 @@ apex_worker_stage()
     } > "$APEX_COORD_DIR/context" || return 1
     sync
     # Every context value must be present and single-line before launching.
-    for name in code version installer stock_sig accounts stock_apk_id stock_apk_sha \
+    for name in code version installer stock_sig accounts id_boot stock_apk_id stock_apk_sha \
             stock_xml_id xml_sha stage_dev; do
         apex_ctx "$name" >/dev/null || { echo "FAIL: context $name" >&2; return 1; }
     done
@@ -2262,12 +2379,22 @@ apex_worker_discard_unstarted()
     local v
     apex_worker_require_scope || return 1
     apex_data_private "$APEX_COORD_DIR" && apex_platform_load || return 1
-    [ "$(apex_coord_state)" = NEW ] && ! apex_worker_lock_alive || return 1
+    APEX_LOCK_TRIES=1 apex_worker_lock || return 1
+    apex_worker_discard_locked
+    local rc=$?
+    apex_worker_unlock
+    return "$rc"
+}
+
+apex_worker_discard_locked()
+{
+    local v
+    [ "$(apex_coord_state)" = NEW ] || return 1
     for v in "$APEX_CODE_VAULT" "$APEX_CE_VAULT" "$APEX_DE_VAULT"; do
         apex_data_private "$v" && [ -z "$(ls -A "$v")" ] || return 1
     done
     [ "$(ls -A "$APEX_TXN" | LC_ALL=C sort | tr '\n' ' ')" = 'GmsCore.apk permissions.xml ' ] || return 1
-    [ "$(apex_platform_in_ns /proc/1/ns/mnt _ns-rows)" = 0 ] || return 1
+    [ "$(apex_platform_init_rows)" = 0 ] || return 1
     APEX_STAGED="$APEX_DE_VAULT $APEX_CE_VAULT $APEX_CODE_VAULT $APEX_TXN $APEX_COORD_DIR"
     apex_worker_unstage
     apex_data_absent "$APEX_COORD_DIR"
@@ -2317,12 +2444,13 @@ apex_worker_main()
             apex_worker_activate "$3" "$4" "$5" "$self";;
         discard-unstarted) apex_worker_discard_unstarted;;
         _supervise) apex_worker_supervise "$2";;
-        _watchdog) apex_worker_watchdog "$2";;
-        _init-bind) apex_platform_load && apex_platform_bind_here;;
+        _watchdog) apex_worker_watchdog "$2" "${3:-}";;
+        _init-bind) apex_platform_entered_ok && apex_platform_load && apex_platform_bind_here;;
         _init-undo) apex_platform_load && apex_platform_undo_here init;;
         _ns-undo) apex_platform_load && apex_platform_undo_here other;;
         _ns-rows) apex_platform_rows_here;;
         _hash)
+            apex_platform_entered_ok || return 1
             case "$2" in "$APEX_GMS_TARGET"|"$APEX_XML_TARGET") apex_pkg_hash "$2";; *) return 2;; esac;;
         *) echo 'usage: status|recover|restore' >&2; return 2;;
     esac

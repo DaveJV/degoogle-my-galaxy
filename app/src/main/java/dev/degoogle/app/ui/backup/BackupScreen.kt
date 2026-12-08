@@ -168,21 +168,21 @@ fun BackupScreen(ui: UiState, vm: AppViewModel) {
         ) {
             Button(
                 onClick = { vm.restoreBackup() },
-                enabled = f.backupPresent && !ui.operationInProgress && !pureMode,
+                enabled = f.backupPresent && !ui.operationInProgress && !pureMode && !ui.apex.supersedesLegacyActions,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(0.dp),
             ) { Text(stringResource(R.string.backup_btn_restore_data)) }
 
             Button(
                 onClick = { vm.createBackup() },
-                enabled = !ui.operationInProgress && !pureMode,
+                enabled = !ui.operationInProgress && !pureMode && !ui.apex.supersedesLegacyActions,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(0.dp),
             ) { Text(stringResource(R.string.backup_btn_update_snapshot)) }
 
             Button(
                 onClick = { showDeleteConfirmation.value = true },
-                enabled = f.backupPresent && !ui.operationInProgress,
+                enabled = f.backupPresent && !ui.operationInProgress && !ui.apex.supersedesLegacyActions,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(0.dp),
             ) { Text(stringResource(R.string.backup_btn_delete_files)) }

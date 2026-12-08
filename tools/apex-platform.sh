@@ -196,12 +196,15 @@ apex_platform_bind_here()
 }
 
 # Undo inside one namespace. Init's namespace is journaled; other namespaces
-# use the read-only ownership check. A target without a row must already
-# expose the exact stock identity (for example after a full reboot).
+# use the read-only ownership check. Mount identities (st_dev) are only
+# comparable within the activation boot: after a full reboot every bind is
+# gone, so a row is a failure and stock content is checked by hash in init.
 apex_platform_undo_here()
 {
-    local kind="$1" dev root key target source stock row
+    local kind="$1" dev root key target source stock row same=1
+    apex_platform_entered_ok || return 1
     dev="$(apex_ctx stage_dev)" || return 1
+    [ "$(apex_artifact_boot_id)" = "$(apex_ctx id_boot)" ] || same=0
     for key in permissions gms; do
         case "$key" in
             gms) target="$APEX_GMS_TARGET"; source="$APEX_TXN/GmsCore.apk"; stock="$(apex_ctx stock_apk_id)";;
@@ -210,7 +213,9 @@ apex_platform_undo_here()
         [ -n "$stock" ] || return 1
         root="/adb/${APEX_TXN##*/}/${source##*/}"
         row="$(apex_txn_row "$target")" || return 1
-        if [ "$kind" = init ] && [ -n "$row" ]; then
+        if [ "$same" = 0 ]; then
+            [ -z "$row" ] || return 1
+        elif [ "$kind" = init ] && [ -n "$row" ]; then
             APEX_TXN_DIR="$APEX_TXN"; APEX_TXN_BOOT="$(apex_platform_epoch)" || return 1
             export APEX_TXN_DIR APEX_TXN_BOOT
             apex_txn_undo "$source" "$target" "$dev" "$root" "$stock" || return 1
@@ -223,25 +228,68 @@ apex_platform_undo_here()
     done
 }
 
-# Count rows for either target in one namespace. Prints a number.
+# Every subcommand run through nsenter first proves it is in the namespace
+# the inventory named; a reused PID or descriptor fails closed.
+apex_platform_entered_ok()
+{
+    [ -n "${APEX_EXPECT_NS:-}" ] && [ "$(readlink /proc/self/ns/mnt)" = "$APEX_EXPECT_NS" ]
+}
+
+# Rows for either target in this namespace, then any nsfs mount-namespace
+# pins visible here ("pin mnt:[id]").
 apex_platform_rows_here()
 {
-    awk -v a="$APEX_GMS_TARGET" -v b="$APEX_XML_TARGET" \
-        '$5==a || $5==b {n++} END {print n+0}' "${APEX_TXN_MOUNTINFO:-/proc/self/mountinfo}"
+    apex_platform_entered_ok || return 1
+    awk -v a="$APEX_GMS_TARGET" -v b="$APEX_XML_TARGET" '
+        $5==a || $5==b {n++}
+        { for (i=7;i<=NF && $i!="-";i++); if ($(i+1)=="nsfs" && $4 ~ /^mnt:\[[0-9]+\]$/) pins[$4]=1 }
+        END { print n+0; for (p in pins) print "pin " p }' "${APEX_TXN_MOUNTINFO:-/proc/self/mountinfo}"
 }
 
 # Run a worker subcommand inside the namespace referenced by an nsenter path.
 apex_platform_in_ns()
 {
-    local entry="$1"; shift
-    nsenter --mount="$entry" -- sh "$APEX_WORKER" "$@"
+    local entry="$1" ns="$2"; shift 2
+    APEX_EXPECT_NS="$ns" nsenter --mount="$entry" -- sh "$APEX_WORKER" "$@"
+}
+
+apex_platform_in_init()
+{
+    local ns
+    ns="$(readlink /proc/1/ns/mnt)" || return 1
+    apex_platform_in_ns /proc/1/ns/mnt "$ns" "$@"
+}
+
+apex_platform_init_rows()
+{
+    local out
+    out="$(apex_platform_in_init _ns-rows)" || return 1
+    printf '%s\n' "$out" | head -n 1
+}
+
+# Complete sweep: every reachable namespace has zero rows and every nsfs pin
+# seen from inside any of them is itself in the inventory.
+apex_platform_all_clear()
+{
+    local inv ns entry out pin
+    inv="$(apex_ns_inventory)" || return 1
+    while IFS=' ' read -r ns entry; do
+        [ -n "$ns" ] || continue
+        out="$(apex_platform_in_ns "$entry" "$ns" _ns-rows)" || return 1
+        [ "$(printf '%s\n' "$out" | head -n 1)" = 0 ] || return 1
+        for pin in $(printf '%s\n' "$out" | sed -n 's/^pin //p'); do
+            printf '%s\n' "$inv" | grep -Fq "$pin " || return 1
+        done
+    done <<EOF
+$inv
+EOF
 }
 
 # Namespace-aware removal. Non-init namespaces first, init last, then a fresh
-# inventory must show zero rows everywhere. Unreachable pinned namespaces fail.
+# complete sweep must show zero rows everywhere.
 apex_platform_unbind()
 {
-    local inv init line ns entry rows round=0
+    local inv init ns entry round=0
     apex_platform_guard || return 1
     init="$(readlink /proc/1/ns/mnt)" || return 1
     while [ "$round" -lt 2 ]; do
@@ -249,45 +297,46 @@ apex_platform_unbind()
         inv="$(apex_ns_inventory)" || return 1
         while IFS=' ' read -r ns entry; do
             [ -n "$ns" ] && [ "$ns" != "$init" ] || continue
-            apex_platform_in_ns "$entry" _ns-undo || return 1
+            apex_platform_in_ns "$entry" "$ns" _ns-undo || return 1
         done <<EOF
 $inv
 EOF
-        apex_platform_in_ns /proc/1/ns/mnt _init-undo || return 1
+        apex_platform_in_init _init-undo || return 1
     done
-    apex_platform_guard || return 1
-    inv="$(apex_ns_inventory)" || return 1
-    while IFS=' ' read -r ns entry; do
-        [ -n "$ns" ] || continue
-        rows="$(apex_platform_in_ns "$entry" _ns-rows)" || return 1
-        [ "$rows" = 0 ] || return 1
-    done <<EOF
-$inv
-EOF
+    apex_platform_guard && apex_platform_all_clear
 }
 
 apex_platform_bind()
 {
     apex_platform_guard || return 1
-    apex_platform_in_ns /proc/1/ns/mnt _init-bind || return 1
+    apex_platform_in_init _init-bind || return 1
     apex_platform_guard
+}
+
+# Start stock Android. If the framework is stopped, a complete sweep must
+# first prove no bind survives anywhere.
+apex_platform_start_stock()
+{
+    if apex_platform_stopped; then
+        apex_platform_all_clear || return 1
+    fi
+    apex_platform_start
 }
 
 # ---------------------------------------------------------------- cache
 
 # While any bind row exists the stock GMS parser-cache entry must be the exact
-# pre-activation bytes. With no binds, a non-stock entry is moved aside (never
-# deleted) so the next scan reparses the genuine stock APK; absence is safe.
+# pre-activation bytes. A non-stock entry is moved aside (never deleted) only
+# with the framework stopped and a complete sweep showing no binds; absence
+# is safe because the next scan reparses the genuine stock APK.
 apex_platform_cache()
 {
-    local expected file current rows
+    local expected file current
     expected="$(cat "$APEX_COORD_DIR/cache.expected")" || return 1
     if apex_stock_cache_verify "$APEX_CACHE_ROOT" "$APEX_BACKING" "$expected"; then
         return 0
     fi
-    rows="$(apex_platform_in_ns /proc/1/ns/mnt _ns-rows)" || return 1
-    [ "$rows" = 0 ] || return 1
-    apex_platform_guard || return 1
+    apex_platform_guard && apex_platform_all_clear || return 1
     current="$(apex_cache_plan "$APEX_CACHE_ROOT")" || return 1
     current="$(printf '%s\n' "$current" | grep '/PrebuiltGmsCoreVic@362204000-' || true)"
     [ -n "$current" ] || return 0
@@ -369,18 +418,25 @@ apex_platform_identity_lines()
 apex_platform_accounts_ok()
 {
     local now
-    now="$(apex_platform_account_count)" || return 1
+    now="$(apex_platform_accounts)" || {
+        printf 'ACCOUNTS_UNREADABLE\n' >> "$APEX_COORD_DIR/events"; return 1; }
     [ "$now" = "$(apex_ctx accounts)" ] && return 0
     printf 'ACCOUNTS_CHANGED expected=%s observed=%s\n' "$(apex_ctx accounts)" "$now" >> "$APEX_COORD_DIR/events"
     return 1
 }
 
-apex_platform_account_count()
+# "<count>:<sha256>" of the sorted Google account (name,type) entries from a
+# complete, successful owner-only dump. Only the hash is stored.
+apex_platform_accounts()
 {
-    local n
-    n="$(timeout 30 dumpsys account | grep -c 'type=com[.]google}')" || n=0
-    case "$n" in ''|*[!0-9]*) return 1;; esac
-    printf '%s\n' "$n"
+    local f="$APEX_COORD_DIR/.accounts" list n
+    if ! timeout 30 dumpsys account > "$f" 2>/dev/null; then rm -f "$f"; return 1; fi
+    [ "$(grep -c '^User UserInfo{' "$f")" = 1 ] && grep -q '^User UserInfo{0:' "$f" &&
+        grep -Eq '^[[:space:]]+Accounts: [0-9]+$' "$f" || { rm -f "$f"; return 1; }
+    list="$(grep -o 'Account {name=[^}]*, type=com[.]google}' "$f" | LC_ALL=C sort -u)"
+    rm -f "$f"
+    if [ -z "$list" ]; then n=0; else n="$(printf '%s\n' "$list" | wc -l | tr -d ' ')"; fi
+    printf '%s:%s\n' "$n" "$(printf '%s\n' "$list" | sha256sum | cut -d' ' -f1)"
 }
 
 # Store and GSF must keep their exact code/signature identity.
@@ -402,22 +458,27 @@ apex_platform_verify_microg()
     apex_platform_same_boot || return 1
     apex_platform_dump "$APEX_GMS" "$d/dump.microg" || return 1
     apex_platform_microg_identity "$d/dump.microg" "$(apex_ctx stock_sig)" || return 1
-    [ "$(apex_platform_in_ns /proc/1/ns/mnt _hash "$APEX_GMS_TARGET")" = "$APEX_MICROG_SHA" ] || return 1
+    [ "$(apex_platform_in_init _hash "$APEX_GMS_TARGET")" = "$APEX_MICROG_SHA" ] || return 1
     timeout 30 logcat -d -b all -t "$(cat "$d/start.time")" > "$d/log.microg" 2>/dev/null || return 1
     apex_platform_log_check "$d/log.microg" || return 1
     apex_platform_accounts_ok || return 1
     apex_platform_others_unchanged
 }
 
+# No bind in init and both APEX targets expose the exact stock bytes.
+apex_platform_stock_targets_ok()
+{
+    [ "$(apex_platform_init_rows)" = 0 ] &&
+        [ "$(apex_platform_in_init _hash "$APEX_GMS_TARGET")" = "$(apex_ctx stock_apk_sha)" ] &&
+        [ "$(apex_platform_in_init _hash "$APEX_XML_TARGET")" = "$APEX_XML_STOCK_SHA" ]
+}
+
 apex_platform_verify_factory()
 {
     local d="$APEX_COORD_DIR" raw paths
-    [ "$(apex_platform_in_ns /proc/1/ns/mnt _ns-rows)" = 0 ] || return 1
+    apex_platform_stock_targets_ok || return 1
     apex_platform_dump "$APEX_GMS" "$d/dump.factory" || return 1
-    if apex_platform_factory_identity "$d/dump.factory"; then
-        [ "$(apex_platform_in_ns /proc/1/ns/mnt _hash "$APEX_GMS_TARGET")" = "$(apex_ctx stock_apk_sha)" ]
-        return $?
-    fi
+    apex_platform_factory_identity "$d/dump.factory" && return 0
     # The verified stock update is also acceptable (nothing was moved).
     raw="$(timeout 20 pm path "$APEX_GMS")" || return 1
     paths="$(apex_pkg_paths "$APEX_GMS" "$raw")" || return 1
@@ -428,7 +489,7 @@ apex_platform_verify_factory()
 apex_platform_verify_stock()
 {
     local d="$APEX_COORD_DIR" raw paths
-    [ "$(apex_platform_in_ns /proc/1/ns/mnt _ns-rows)" = 0 ] || return 1
+    apex_platform_stock_targets_ok || return 1
     apex_platform_dump "$APEX_GMS" "$d/dump.stock" || return 1
     apex_stock_update_identity "$d/dump.stock" "$APEX_GMS_UID" "$(apex_ctx version)" || return 1
     raw="$(timeout 20 pm path "$APEX_GMS")" || return 1
@@ -513,7 +574,7 @@ apex_platform_preflight()
         [ "$(apex_txn_id "$APEX_XML_TARGET")" = "$(apex_ctx stock_xml_id)" ] || return 1
     [ "$(apex_pkg_hash "$APEX_TXN/GmsCore.apk")" = "$APEX_MICROG_SHA" ] &&
         [ "$(apex_pkg_hash "$APEX_TXN/permissions.xml")" = "$(apex_ctx xml_sha)" ] || return 1
-    [ "$(apex_platform_in_ns /proc/1/ns/mnt _ns-rows)" = 0 ] || return 1
+    [ "$(apex_platform_init_rows)" = 0 ] || return 1
     apex_platform_accounts_ok || return 1
     apex_platform_others_unchanged
 }

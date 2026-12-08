@@ -85,6 +85,25 @@ fun HomeScreen(
             )
         }
 
+        if (ui.apex.supersedesLegacyActions) {
+            // Shown before and independently of the legacy probe result.
+            ApexTransactionContent(ui, vm)
+            ui.error?.let { ErrorLine(it, ui.errorDetail) }
+            InfoCard(
+                title = stringResource(
+                    if (ui.operationInProgress) R.string.operation_log_live
+                    else R.string.operation_log_last,
+                ),
+            ) {
+                OperationLog(
+                    steps = ui.steps,
+                    inProgress = ui.operationInProgress,
+                    modifier = Modifier.padding(top = 8.dp),
+                )
+            }
+            return@Column
+        }
+
         if (ui.hasResult && !ui.resultCurrent) {
             Text(
                 text = stringResource(R.string.home_result_stale),
@@ -156,10 +175,7 @@ fun HomeScreen(
             }
         }
 
-        if (ui.apex.supersedesLegacyActions) {
-            // Legacy mask and rollback actions do not apply to an APEX transaction.
-            ApexTransactionContent(ui, vm)
-        } else {
+        run {
             if (ui.recoveryRequired) {
                 InfoCard(stringResource(R.string.error_title)) {
                     Text(

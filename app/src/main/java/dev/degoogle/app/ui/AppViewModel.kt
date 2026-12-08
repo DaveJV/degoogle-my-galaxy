@@ -7,7 +7,6 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.degoogle.app.backup.BackupManager
 import dev.degoogle.app.data.Prefs
-import dev.degoogle.app.domain.ApexAction
 import dev.degoogle.app.domain.ApexTransactionStatus
 import dev.degoogle.app.domain.DeviceState
 import dev.degoogle.app.domain.OperationMode
@@ -186,10 +185,7 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
             // Read-only; reported even if the legacy probe fails afterwards.
             val apexStatus = apexWorker?.status()
             _ui.update {
-                it.copy(
-                    apex = apexStatus ?: if (apexWorker == null) ApexTransactionStatus.NONE
-                    else ApexTransactionStatus.NONE.copy(present = true, action = ApexAction.BLOCKED),
-                )
+                it.copy(apex = apexStatus ?: ApexTransactionStatus.UNAVAILABLE)
             }
 
             val probe = backend.probe()
@@ -485,6 +481,7 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
 
     /** Executes the selected operation after explicit slider confirmation. */
     fun degoogle() {
+        if (legacyBlocked()) return
         val initial = _ui.value
         if (!initial.resultCurrent || initial.refreshing || initial.state != DeviceState.STOCK || initial.operationInProgress || initial.recoveryRequired) return
         val mode = initial.selectedMode ?: return
@@ -587,6 +584,7 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
 
     /** Executa a fase final pós-boot (MICROG_BOOTED → ativo). */
     fun finalizeIfNeeded() {
+        if (legacyBlocked()) return
         if (!_ui.value.resultCurrent || _ui.value.refreshing) return
         if (_ui.value.facts.operationMode == OperationMode.PURE) return
         val m = microg ?: return
@@ -640,6 +638,7 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun createBackup() {
+        if (legacyBlocked()) return
         if (!_ui.value.resultCurrent || _ui.value.refreshing) return
         if (isPureModeActive()) return
         val m = microg ?: return
@@ -673,6 +672,7 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
 
     /** Restaura manualmente o backup local no formato do MicroG Session. */
     fun restoreBackup() {
+        if (legacyBlocked()) return
         if (!_ui.value.resultCurrent || _ui.value.refreshing) return
         if (isPureModeActive()) return
         val m = microg ?: return
@@ -709,6 +709,7 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
      * updates (volta ao base).
      */
     fun removeGmsUpdate() {
+        if (legacyBlocked()) return
         if (!_ui.value.resultCurrent || _ui.value.refreshing || _ui.value.facts.hasApexEvidence) return
         val b = backend ?: return
         launchGuarded {
@@ -741,6 +742,7 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun deleteBackup() {
+        if (legacyBlocked()) return
         if (!_ui.value.resultCurrent || _ui.value.refreshing) return
         val bm = backupManager ?: return
         launchGuarded {
@@ -805,6 +807,7 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun restoreGoogle(wipeData: Boolean = true) {
+        if (legacyBlocked()) return
         if (!_ui.value.resultCurrent || _ui.value.refreshing) return
         val m = microg ?: return
         launchGuarded {
@@ -876,6 +879,9 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Legacy mask/rollback mutations never run beside an APEX transaction. */
+    private fun legacyBlocked(): Boolean = _ui.value.apex.supersedesLegacyActions
+
     private fun isPureModeActive(): Boolean {
         val current = _ui.value
         return !current.facts.stockRestoreConfirmed && (
@@ -889,6 +895,7 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
      * restore-stock + reboot. Binder so aqui, nunca no restore pre-reboot.
      */
     fun reindexStock() {
+        if (legacyBlocked()) return
         val current = _ui.value
         if (!current.resultCurrent || current.refreshing || current.operationInProgress ||
             current.state != DeviceState.RESTORE_PREPARED || !current.facts.stockReindexReady
@@ -924,6 +931,7 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
      * fallback para reboot completo aqui.
      */
     fun softReboot() {
+        if (legacyBlocked()) return
         if (!_ui.value.resultCurrent || _ui.value.refreshing) return
         val r = reboot ?: return
         launchGuarded {
