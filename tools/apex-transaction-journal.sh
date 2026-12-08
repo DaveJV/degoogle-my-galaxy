@@ -12,7 +12,7 @@ apex_txn_record()
     case "$state" in INTENT|SEALED|UNMOUNT_INTENT|RESTORED) ;; *) return 1;; esac
     case "$target" in
         /apex/com.google.android.gmssystem/priv-app/PrebuiltGmsCoreVic@362204000/PrebuiltGmsCoreVic.apk) key=gms ;;
-        /product/etc/permissions/privapp-permissions-google-product.xml) key=permissions ;;
+        /apex/com.google.android.gmssystem/etc/permissions/privapp_allowlist_com.google.android.gmssystem.xml) key=permissions ;;
         *) return 1 ;;
     esac
     case "$source" in "$dir/GmsCore.apk"|"$dir/permissions.xml") ;; *) return 1;; esac

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate a host-only, narrowly scoped candidate PRODUCT permission XML.
+"""Generate a host-only, narrowly scoped candidate permission XML.
 
 Inputs are a stock XML from the target firmware, a trusted APK's permission
 inventory, PRODUCT allow/deny sets and a separately captured APEX allowlist. No Android
@@ -17,6 +17,7 @@ PACKAGE = "com.google.android.gms"
 REVIEWED = frozenset("android.permission." + p for p in (
     "INSTALL_LOCATION_PROVIDER", "NETWORK_SCAN", "WATCH_APPOPS"))
 TARGET = re.compile(r"/product/etc/(?:permissions|sysconfig)/[A-Za-z0-9_.-]+\.xml")
+APEX_TARGET = "/apex/com.google.android.gmssystem/etc/permissions/privapp_allowlist_com.google.android.gmssystem.xml"
 ANDROID = "{http://schemas.android.com/apk/res/android}"
 
 def parse_set(raw):
@@ -65,8 +66,8 @@ def insert_permissions(stock, missing):
     return result
 
 def plan(stock, target, requested, platform, allow, deny, apex_allow, apex_deny):
-    if not TARGET.fullmatch(target) or ".." in PurePosixPath(target).parts:
-        raise ValueError("Target must be an existing PRODUCT configuration XML")
+    if (not TARGET.fullmatch(target) and target != APEX_TARGET) or ".." in PurePosixPath(target).parts:
+        raise ValueError("Target must be an existing reviewed configuration XML")
     if allow & deny or apex_allow & apex_deny:
         raise ValueError("Conflicting permission evidence")
     if re.search(br"<!DOCTYPE|<!ENTITY", stock, re.I):
@@ -80,7 +81,8 @@ def plan(stock, target, requested, platform, allow, deny, apex_allow, apex_deny)
     block = matches[0]
     local_allow = {x.get("name") for x in block.findall("permission")}
     local_deny = {x.get("name") for x in block.findall("deny-permission")}
-    if not local_allow <= allow or not local_deny <= deny:
+    target_allow, target_deny = (apex_allow, apex_deny) if target == APEX_TARGET else (allow, deny)
+    if not local_allow <= target_allow or not local_deny <= target_deny:
         raise ValueError("Stock XML conflicts with effective permission evidence")
     levels = {x.get(ANDROID+"name"): x.get(ANDROID+"protectionLevel", "")
               for x in platform.findall("permission")}

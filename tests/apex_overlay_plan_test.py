@@ -63,6 +63,16 @@ class TestPlan(unittest.TestCase):
     def test_unreviewed(self):
         with self.assertRaises(ValueError):
             plan(STOCK,TARGET,{A,E},PLATFORM,{A},set())
+    def test_apex_target(self):
+        xml, report = overlay.plan(STOCK, overlay.APEX_TARGET, {A,B,C,D}, PLATFORM, {C}, set(), {A}, set())
+        self.assertEqual(report["added"], sorted([B,D]))
+        self.assertEqual(report["target"], overlay.APEX_TARGET)
+        for perm in [B,D]:
+            xml=xml.replace(b'<permission name="'+perm.encode()+b'"/>', b'', 1)
+        self.assertEqual(xml, STOCK)
+    def test_apex_target_requires_apex_evidence(self):
+        with self.assertRaisesRegex(ValueError, "Stock XML conflicts"):
+            overlay.plan(STOCK, overlay.APEX_TARGET, {A,B}, PLATFORM, {A}, set(), set(), set())
     def test_wrong_partition(self):
         with self.assertRaises(ValueError):
             plan(STOCK,"/apex/com.google.android.gmssystem/etc/permissions/privapp.xml",{A,B},PLATFORM,{A},set())

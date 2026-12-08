@@ -54,7 +54,7 @@ apex_artifact_move()
     local key dst file identity p1 p2
     apex_artifact_vault "$vault" && [ -x "$policy" ] && [ -x "$rename" ] || return 1
     key="$(apex_artifact_key "$kind" "$src" "$pkg")" || return 1
-    apex_artifact_before_start "$vault" && "$guard" || return 1
+    apex_artifact_prepare_boot "$vault" && apex_artifact_before_start "$vault" && "$guard" || return 1
     case "$kind" in
         code)
             [ "$(apex_code_validate "$pkg" "$paths" "$vault" "$policy")" = "$src" ] || return 1
@@ -105,9 +105,31 @@ apex_artifact_return_before_scan()
 
 # A durable one-way fence is set before any framework start. Any existing
 # marker, even an incomplete write, prohibits raw code return.
+apex_artifact_boot_id()
+{
+    cat /proc/sys/kernel/random/boot_id
+}
+apex_artifact_prepare_boot()
+{
+    local vault="$1" boot
+    apex_artifact_vault "$vault" && apex_data_absent "$vault/framework-started" || return 1
+    boot="$(apex_artifact_boot_id)" || return 1
+    printf '%s\n' "$boot" | grep -Eq '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' || return 1
+    if apex_data_absent "$vault/boot"; then
+        # A surviving journal without boot evidence is not a fresh vault.
+        apex_data_absent "$vault/code.com.google.android.gms.journal" || return 1
+        (umask 077; set -C; printf '%s\n' "$boot" > "$vault/boot") || return 1
+        sync || return 1
+    fi
+    apex_artifact_before_start "$vault"
+}
 apex_artifact_before_start()
 {
-    apex_artifact_vault "$1" && apex_data_absent "$1/framework-started"
+    local vault="$1" boot
+    apex_artifact_vault "$vault" && apex_data_absent "$vault/framework-started" || return 1
+    [ -f "$vault/boot" ] && [ ! -L "$vault/boot" ] || return 1
+    boot="$(apex_artifact_boot_id)" || return 1
+    [ -n "$boot" ] && [ "$(cat "$vault/boot")" = "$boot" ]
 }
 apex_artifact_fence_start()
 {

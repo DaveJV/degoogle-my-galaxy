@@ -27,6 +27,8 @@ apex_artifact_identity() {
     [ ! -L "$1" ] && { [ -d "$1" ] || [ -f "$1" ]; } || return 1
     printf '%s:fixture_label\n' "$(stat -c '%d:%i:%u:%g:%a' "$1")"
 }
+fixture_boot=12345678-1234-1234-1234-123456789abc
+apex_artifact_boot_id() { echo "$fixture_boot"; }
 guard() { [ ! -e "$tmp/blocked" ]; }
 cat > "$tmp/rename" <<'EOF'
 #!/bin/sh
@@ -51,6 +53,10 @@ apex_artifact_return_before_scan "${args[@]}"
 grep -qx state=RETURNED "$fixture_vault/code.gms.journal"
 apex_artifact_return_before_scan "${args[@]}"
 reject apex_artifact_move "${args[@]}" "$fixture_src/base.apk"
+fixture_boot=aaaaaaaa-1234-1234-1234-123456789abc
+reject apex_artifact_return_before_scan "${args[@]}"
+reject apex_artifact_fence_start "$fixture_vault"
+fixture_boot=12345678-1234-1234-1234-123456789abc
 apex_artifact_fence_start "$fixture_vault"
 reject apex_artifact_return_before_scan "${args[@]}"
 reject apex_artifact_fence_start "$fixture_vault"
