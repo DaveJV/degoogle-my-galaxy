@@ -34,3 +34,42 @@ cp "$tmp/manifest.saved" "$tmp/apks.tsv"
 printf changed > "$tmp/identity.after"
 reject apex_stock_update_manifest "$tmp"
 echo 'PASS: verified restore APK set, corrupt backup, wrong package, duplicate split, incomplete manifest and changed identity'
+
+# Verify the real parser against synthetic package blocks, including a
+# hidden system package which must never satisfy the active package gate.
+cat > "$tmp/dump" <<'EOF'
+Packages:
+  Package [com.google.android.gms] (abc):
+    appId=10270
+    versionCode=264633035 minSdk=35 targetSdk=37
+    pkgFlags=[ SYSTEM HAS_CODE UPDATED_SYSTEM_APP ]
+Hidden system packages:
+  Package [com.google.android.gms] (def):
+    appId=10270
+    versionCode=262436035 minSdk=35 targetSdk=37
+    pkgFlags=[ SYSTEM HAS_CODE ]
+EOF
+apex_stock_update_identity "$tmp/dump" 10270 264633035
+reject apex_stock_update_identity "$tmp/dump" 10271 264633035
+reject apex_stock_update_identity "$tmp/dump" 10270 262436035
+sed -i '0,/UPDATED_SYSTEM_APP/s/UPDATED_SYSTEM_APP/OTHER/' "$tmp/dump"
+reject apex_stock_update_identity "$tmp/dump" 10270 264633035
+sed -i '0,/OTHER/s/OTHER/UPDATED_SYSTEM_APP/' "$tmp/dump"
+sed -i '0,/appId=10270/s/appId=10270/appId=10270\n    sharedUser=bad/' "$tmp/dump"
+reject apex_stock_update_identity "$tmp/dump" 10270 264633035
+
+# Fixture directories substitute only the Android-specific path validator.
+cp "$tmp/identity.before" "$tmp/identity.after"
+mkdir "$tmp/reinstalled"
+for n in $(seq 1 12); do
+    if [ "$n" = 1 ]; then name=base.apk; else name="split_$n.apk"; fi
+    cp "$tmp/$n.apk" "$tmp/reinstalled/$name"
+done
+apex_code_dir() { printf '%s\n' "$tmp/reinstalled"; }
+paths="$(find "$tmp/reinstalled" -type f | sort)"
+apex_stock_update_verify_files "$tmp" "$paths"
+printf wrong > "$tmp/reinstalled/base.apk"
+reject apex_stock_update_verify_files "$tmp" "$paths"
+cp "$tmp/1.apk" "$tmp/reinstalled/base.apk"
+reject apex_stock_update_verify_files "$tmp" "$(printf '%s\n' "$paths" | sed '$d')"
+echo 'PASS: restored split hashes, new code path, active UID, version and system update flags'

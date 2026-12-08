@@ -44,3 +44,59 @@ apex_stock_update_manifest()
         n=$((n+1))
     done
 )
+
+# Compare restored stock code by APK basename and content, not by /data/app
+# directory: PackageInstaller chooses a new random directory on reinstall.
+# All checks are read-only. Call before authorizing return of preserved data.
+apex_stock_update_verify_files()
+(
+    local snapshot="$1" paths="$2" original name digest extra live count=0
+    local base path matched
+    apex_stock_update_manifest "$snapshot" >/dev/null || return 1
+    apex_code_dir com.google.android.gms "$paths" >/dev/null || return 1
+    while IFS="$(printf '\t')" read -r name digest original extra; do
+        base="${original##*/}"
+        matched=""
+        for path in $paths; do
+            [ "${path##*/}" = "$base" ] || continue
+            [ -z "$matched" ] || return 1
+            matched="$path"
+        done
+        [ -n "$matched" ] && [ -f "$matched" ] && [ ! -L "$matched" ] || return 1
+        [ "$(realpath "$matched")" = "$matched" ] || return 1
+        live="$(apex_pkg_hash "$matched")" || return 1
+        [ "$live" = "$digest" ] || return 1
+        count=$((count+1))
+    done < "$snapshot/apks.tsv"
+    [ "$count" = 12 ] &&
+        [ "$(printf '%s\n' "$paths" | wc -l | tr -d ' ')" = "$count" ]
+)
+
+# Check the active package block (never the hidden factory block). Actual
+# APK hashes provide the signer/content check; UID and flags are additional
+# preconditions before the caller stops the framework for data return.
+apex_stock_update_identity()
+{
+    local file="$1" expected_uid="$2" expected_version="$3"
+    [ -f "$file" ] && [ ! -L "$file" ] || return 1
+    awk -v uid="$expected_uid" -v version="$expected_version" '
+        /^Hidden system packages:/ { active=0 }
+        /^[[:space:]]*Package \[com[.]google[.]android[.]gms\] / {
+            if (!hidden) {active=1; n++}
+        }
+        /^Hidden system packages:/ {hidden=1}
+        active && /^[[:space:]]*appId=/ {
+            sub(/^[[:space:]]*appId=/,"")
+            if ($0==uid) id++; else bad=1
+        }
+        active && /^[[:space:]]*versionCode=/ {
+            sub(/^[[:space:]]*versionCode=/,"")
+            if ($1==version) v++; else bad=1
+        }
+        active && /^[[:space:]]*pkgFlags=/ {
+            if ($0 ~ /(^|[[:space:]])UPDATED_SYSTEM_APP([[:space:]]|]|$)/) flags++; else bad=1
+        }
+        active && /^[[:space:]]*sharedUser=/ {bad=1}
+        END {exit !(n==1 && id==1 && v==1 && flags==1 && !bad)}
+    ' "$file"
+}
