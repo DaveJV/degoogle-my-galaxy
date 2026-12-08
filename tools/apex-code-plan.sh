@@ -1,5 +1,5 @@
 # Read-only planning for updated APK directory preservation and narrow
-# parser-cache invalidation. No PackageManager writes or filesystem mutation.
+# parser-cache inspection. No PackageManager writes or filesystem mutation.
 # Current scope: Android 17 owner-user GMS/Play Store on the tested layout.
 # The coordinator must revalidate these results after framework quiescence.
 
@@ -79,4 +79,27 @@ apex_cache_plan()
             printf '%s\n' "$f"
         done
     done
+}
+
+# Activation must retain the exact fresh stock parser-cache entry.
+apex_stock_cache_fingerprint()
+{
+    local root="$1" backing="$2" files file mtime apex_mtime digest
+    [ -f "$backing" ] && [ ! -L "$backing" ] || return 1
+    files="$(apex_cache_plan "$root")" || return 1
+    file="$(printf '%s\n' "$files" | grep '/PrebuiltGmsCoreVic@362204000-')" || return 1
+    [ "$(printf '%s\n' "$file" | wc -l | tr -d ' ')" = 1 ] || return 1
+    [ "$(stat -c '%u:%g:%a' "$file")" = 1000:1000:600 ] || return 1
+    mtime="$(stat -c %Y "$file")" || return 1
+    apex_mtime="$(stat -c %Y "$backing")" || return 1
+    [ "$mtime" -gt "$apex_mtime" ] || return 1
+    digest="$(sha256sum "$file")" || return 1
+    printf '%s\n%s\n%s\n' "$file" "$mtime" "${digest%% *}"
+}
+apex_stock_cache_verify()
+{
+    local expected="$3" actual
+    [ -n "$expected" ] || return 1
+    actual="$(apex_stock_cache_fingerprint "$1" "$2")" || return 1
+    [ "$actual" = "$expected" ]
 }

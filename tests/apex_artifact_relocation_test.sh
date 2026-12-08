@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 reject() { if "$@"; then echo "unexpected success" >&2; exit 1; fi; }
 [ "$(apex_artifact_key code /data/app/~~abc/com.google.android.gms-def com.google.android.gms)" = code.com.google.android.gms ]
 reject apex_artifact_key code /data/app/~~abc/com.google.android.gms-def com.android.vending
-[ "$(apex_artifact_key cache /data/system/package_cache/0123456789abcdef0123456789abcdef01234567/Phonesky-16-123 '')" = cache.0123456789abcdef0123456789abcdef01234567.Phonesky-16-123 ]
+reject apex_artifact_key cache /data/system/package_cache/0123456789abcdef0123456789abcdef01234567/Phonesky-16-123 ''
 reject apex_artifact_key cache /data/system/package_cache/0123456789abcdef0123456789abcdef01234567/GoogleServicesFramework-16-123 ''
 reject apex_artifact_key cache /data/system/package_cache/../Phonesky-16-123 ''
 tmp="$(mktemp -d)"
@@ -51,4 +51,7 @@ apex_artifact_return_before_scan "${args[@]}"
 grep -qx state=RETURNED "$fixture_vault/code.gms.journal"
 apex_artifact_return_before_scan "${args[@]}"
 reject apex_artifact_move "${args[@]}" "$fixture_src/base.apk"
-echo 'PASS: scoped paths, guard, interruption, conflict and exact return'
+apex_artifact_fence_start "$fixture_vault"
+reject apex_artifact_return_before_scan "${args[@]}"
+reject apex_artifact_fence_start "$fixture_vault"
+echo 'PASS: scoped paths, guard, interruption, conflict, exact return and start fence'

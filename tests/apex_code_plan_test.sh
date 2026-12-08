@@ -34,3 +34,29 @@ rm "$d/Phonesky-unexpected"
 mkdir "$tmp/unrecognized"
 reject apex_cache_plan "$tmp"
 echo 'PASS: update code path and scoped cache planning fixtures'
+
+# Cache freshness and fingerprint changes must fail closed.
+r="$tmp/fresh"
+mkdir -p "$r/0123456789abcdef0123456789abcdef01234567"
+f="$r/0123456789abcdef0123456789abcdef01234567/PrebuiltGmsCoreVic@362204000-528--639838696"
+backing="$tmp/factory.apex"
+printf stock > "$f"
+touch "$backing"
+touch -t 202001010000 "$backing"
+stat() {
+    if [ "$1" = -c ] && [ "$2" = '%u:%g:%a' ] && [ "$3" = "$f" ]; then
+        echo 1000:1000:600
+    else
+        command stat "$@"
+    fi
+}
+saved="$(apex_stock_cache_fingerprint "$r" "$backing")"
+apex_stock_cache_verify "$r" "$backing" "$saved"
+printf changed > "$f"
+reject apex_stock_cache_verify "$r" "$backing" "$saved"
+touch -t 201901010000 "$f"
+reject apex_stock_cache_fingerprint "$r" "$backing"
+touch -t 202101010000 "$f"
+mv "$f" "$f.saved"
+reject apex_stock_cache_fingerprint "$r" "$backing"
+echo 'PASS: stock cache fingerprint and freshness gates'

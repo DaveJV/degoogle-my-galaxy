@@ -18,7 +18,7 @@ for pkg in com.google.android.gms com.android.vending com.google.android.gsf; do
     apex_pkg_verify_snapshot "$pkg" "$backup" || die "stock backup is stale or incomplete: $pkg"
     echo "PASS: current stock APK backup and package identity: $pkg"
 done
-for pkg in com.google.android.gms com.android.vending; do
+for pkg in com.google.android.gms; do
     raw="$(timeout 20 pm path "$pkg")" || die "package query failed"
     paths="$(apex_pkg_paths "$pkg" "$raw")" || die "bad package paths"
     code="$(apex_code_validate "$pkg" "$paths" /data/adb "$policy")" || die "code vault policy or path mismatch: $pkg"
@@ -31,12 +31,8 @@ for pkg in com.google.android.gms com.android.vending; do
     done
     echo "PASS: $pkg appId $appids, update code and both data encryption policies"
 done
-caches="$(apex_cache_plan /data/system/package_cache)" || die "unexpected cache layout"
-[ -n "$caches" ] || die "no target parser caches found; review layout"
-printf '%s\n' "$caches" | while IFS= read -r f; do
-    [ "$(stat -c '%u:%g:%a' "$f")" = 1000:1000:600 ] || die "unexpected cache metadata"
-    echo "PASS: targeted cache ${f##*/}"
-done
+cache="$(apex_stock_cache_fingerprint /data/system/package_cache /product/apex/com.google.android.gmssystem.prodvic.apex)" || die "stock GMS parser cache missing or stale"
+echo 'PASS: preserve fresh stock GMS parser cache'
 [ "$boot" = "$(cat /proc/sys/kernel/random/boot_id)" ] || die "boot changed during planning"
-echo 'PASS: read-only activation preflight; GSF untouched; no package or cache mutation'
+echo 'PASS: read-only activation preflight; Store and GSF untouched; no package or cache mutation'
 echo 'NOTE: framework quiescence, namespace propagation, activation and stock return are not authorized by this result.'

@@ -1,7 +1,7 @@
-# Move only verified update-code directories and targeted parser-cache files.
+# Move only the verified GMS update-code directory.
 # Caller holds the operation lock, has stopped all writers, and supplies a
 # trusted guard. Return is for pre-scan rollback only: after framework start
-# the old parser cache must not be restored. No production entrypoint here.
+# the stock update must be reinstalled through PackageManager. No production entrypoint here.
 
 apex_artifact_identity()
 {
@@ -29,18 +29,12 @@ apex_artifact_vault()
 }
 apex_artifact_key()
 {
-    local kind="$1" src="$2" pkg="$3" parent name
+    local kind="$1" src="$2" pkg="$3"
     case "$kind" in
         code)
+            [ "$pkg" = com.google.android.gms ] || return 1
             [ "$(apex_code_dir "$pkg" "$src/base.apk")" = "$src" ] || return 1
             printf 'code.%s\n' "$pkg";;
-        cache)
-            [ -z "$pkg" ] || return 1
-            parent="${src%/*}"; name="${src##*/}"
-            [ "${parent%/*}" = /data/system/package_cache ] || return 1
-            printf '%s\n' "${parent##*/}" | grep -Eq '^[a-f0-9]{40}$' || return 1
-            apex_cache_name "$name" || return 1
-            printf 'cache.%s.%s\n' "${parent##*/}" "$name";;
         *) return 1;;
     esac
 }
@@ -60,15 +54,11 @@ apex_artifact_move()
     local key dst file identity p1 p2
     apex_artifact_vault "$vault" && [ -x "$policy" ] && [ -x "$rename" ] || return 1
     key="$(apex_artifact_key "$kind" "$src" "$pkg")" || return 1
-    "$guard" || return 1
+    apex_artifact_before_start "$vault" && "$guard" || return 1
     case "$kind" in
         code)
             [ "$(apex_code_validate "$pkg" "$paths" "$vault" "$policy")" = "$src" ] || return 1
             p1="$(apex_data_policy "$policy" "$src")" || return 1;;
-        cache)
-            [ -f "$src" ] && [ ! -L "$src" ] && [ "$(realpath "$src")" = "$src" ] || return 1
-            [ "$(stat -c '%u:%g:%a' "$src")" = 1000:1000:600 ] || return 1
-            p1="$(apex_data_policy "$policy" "${src%/*}")" || return 1;;
     esac
     p2="$(apex_data_policy "$policy" "$vault")" || return 1
     [ "$p1" = "$p2" ] && [ "$(stat -c %d "$src")" = "$(stat -c %d "$vault")" ] || return 1
@@ -76,7 +66,7 @@ apex_artifact_move()
     apex_data_absent "$dst" && apex_data_absent "$file" || return 1
     identity="$(apex_artifact_identity "$src")" || return 1
     apex_artifact_write "$file" MOVE_INTENT "$src" "$dst" "$identity" || return 1
-    "$guard" && [ "$(apex_artifact_location "$src" "$dst" "$identity")" = SOURCE ] || return 1
+    apex_artifact_before_start "$vault" && "$guard" && [ "$(apex_artifact_location "$src" "$dst" "$identity")" = SOURCE ] || return 1
     "$rename" "$src" "$dst" || return 1
     [ "$(apex_artifact_location "$src" "$dst" "$identity")" = VAULT ] || return 1
     apex_artifact_write "$file" PRESERVED "$src" "$dst" "$identity"
@@ -94,7 +84,7 @@ apex_artifact_return_before_scan()
     case "$state" in MOVE_INTENT|PRESERVED|RETURN_INTENT|RETURNED) ;; *) return 1;; esac
     printf '%s\n' "$identity" | grep -Eq '^[0-9]+:[0-9]+:[0-9]+:[0-9]+:[0-7]+:.+$' || return 1
     [ "$(cat "$file")" = "$(printf 'schema=1\nstate=%s\nsource=%s\nvault=%s\nidentity=%s\n' "$state" "$src" "$dst" "$identity")" ] || return 1
-    "$guard" || return 1
+    apex_artifact_before_start "$vault" && "$guard" || return 1
     [ "$(realpath "${src%/*}")" = "${src%/*}" ] || return 1
     p1="$(apex_data_policy "$policy" "${src%/*}")" || return 1
     p2="$(apex_data_policy "$policy" "$vault")" || return 1
@@ -105,10 +95,24 @@ apex_artifact_return_before_scan()
         VAULT)
             [ "$state" != RETURNED ] || return 1
             apex_artifact_write "$file" RETURN_INTENT "$src" "$dst" "$identity" || return 1
-            "$guard" && [ "$(apex_artifact_location "$src" "$dst" "$identity")" = VAULT ] || return 1
+            apex_artifact_before_start "$vault" && "$guard" && [ "$(apex_artifact_location "$src" "$dst" "$identity")" = VAULT ] || return 1
             "$rename" "$dst" "$src" || return 1
             [ "$(apex_artifact_location "$src" "$dst" "$identity")" = SOURCE ] || return 1;;
         *) return 1;;
     esac
     apex_artifact_write "$file" RETURNED "$src" "$dst" "$identity"
+}
+
+# A durable one-way fence is set before any framework start. Any existing
+# marker, even an incomplete write, prohibits raw code return.
+apex_artifact_before_start()
+{
+    apex_artifact_vault "$1" && apex_data_absent "$1/framework-started"
+}
+apex_artifact_fence_start()
+{
+    local vault="$1"
+    apex_artifact_before_start "$vault" || return 1
+    (umask 077; set -C; printf 'STARTED\n' > "$vault/framework-started") || return 1
+    sync && [ "$(cat "$vault/framework-started")" = STARTED ]
 }

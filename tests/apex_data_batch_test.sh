@@ -25,7 +25,7 @@ guard() { [ ! -e "$tmp/guard-fail" ]; }
 cat > "$tmp/rename" <<'EOF'
 #!/bin/sh
 if [ -e "$FIXTURE_ROOT/fail" ]; then
-    case "$1:$2" in */user/com.android.vending:*/degoogle-apex.test/com.android.vending) exit 1;; esac
+    case "$1:$2" in */de/user/com.google.android.gms:*/degoogle-apex.test/com.google.android.gms) exit 1;; esac
 fi
 [ ! -e "$2" ] && [ ! -L "$2" ] && mv "$1" "$2"
 EOF
@@ -40,32 +40,34 @@ check_source() {
     done
 }
 touch "$tmp/guard-fail"
-rc=0; apex_batch_move "${args[@]}" 10001 10002 || rc=$?
+rc=0; apex_batch_move "${args[@]}" 10001 || rc=$?
 [ "$rc" = 1 ]
 check_source
 rm "$tmp/guard-fail"
 touch "$tmp/fail"
-rc=0; apex_batch_move "${args[@]}" 10001 10002 || rc=$?
+rc=0; apex_batch_move "${args[@]}" 10001 || rc=$?
 [ "$rc" = 1 ]
 check_source
 grep -qx state=RETURNED "$fixture_journal/ce.com.google.android.gms"
 rm "$tmp/fail" "$fixture_journal/"*
-apex_batch_move "${args[@]}" 10001 10002
+apex_batch_move "${args[@]}" 10001
 for c in ce de; do
-    for p in com.google.android.gms com.android.vending; do
+    for p in com.google.android.gms; do
         [ "$(cat "$tmp/$c/misc/degoogle-apex.test/$p/sentinel")" = "$c/$p" ]
         [ ! -e "$tmp/$c/user/$p" ]
     done
-    [ "$(cat "$tmp/$c/user/com.google.android.gsf/sentinel")" = "$c/com.google.android.gsf" ]
-    [ ! -e "$tmp/$c/misc/degoogle-apex.test/com.google.android.gsf" ]
-    [ ! -e "$fixture_journal/$c.com.google.android.gsf" ]
+    for p in com.google.android.gsf com.android.vending; do
+        [ "$(cat "$tmp/$c/user/$p/sentinel")" = "$c/$p" ]
+        [ ! -e "$tmp/$c/misc/degoogle-apex.test/$p" ]
+        [ ! -e "$fixture_journal/$c.$p" ]
+    done
 done
-mkdir "$tmp/de/user/com.android.vending"
+mkdir "$tmp/de/user/com.google.android.gms"
 rc=0; apex_batch_return "${args[@]}" || rc=$?
 [ "$rc" = 1 ]
-[ -f "$fixture_de/com.android.vending/sentinel" ]
-rmdir "$tmp/de/user/com.android.vending"
+[ -f "$fixture_de/com.google.android.gms/sentinel" ]
+rmdir "$tmp/de/user/com.google.android.gms"
 apex_batch_return "${args[@]}"
 check_source
 apex_batch_return "${args[@]}"
-echo 'PASS: guard, partial failure rollback, four-directory move, GSF untouched, conflict and idempotent recovery'
+echo 'PASS: guard, partial failure rollback, two-directory move, Store and GSF untouched, conflict and idempotent recovery'

@@ -2,12 +2,12 @@
 # deliberately does not invoke this yet. The caller must supply a verified
 # quiescence/stock-identity check, exclusive lock, and trusted native helpers.
 # No restart, package database edit, deletion, or mount happens here.
-# Experimental scope: GMS and Play Store only. GSF remains unchanged.
+# Experimental scope: GMS only. Play Store and GSF remain unchanged.
 
 apex_batch_preflight()
 {
     local policy="$1" rename="$2" ce="$3" de="$4" journal="$5" guard="$6"
-    local gms="$7" store="$8" cls pkg owner vault src parent p_src p_dst
+    local gms="$7" cls pkg owner vault src parent p_src p_dst
     [ -x "$policy" ] && [ -x "$rename" ] || return 1
     apex_data_private "$journal" || return 1
     "$guard" || return 1
@@ -16,12 +16,11 @@ apex_batch_preflight()
         parent="$(apex_data_vault_parent "$cls" 0)" || return 1
         case "$vault" in "$parent"/degoogle-apex.*) ;; *) return 1;; esac
         [ "${vault%/*}" = "$parent" ] && apex_data_private "$vault" || return 1
-        apex_data_absent "$vault/com.google.android.gsf" && apex_data_absent "$journal/$cls.com.google.android.gsf" || return 1
-        for pkg in com.google.android.gms com.android.vending; do
-            case "$pkg" in
-                com.google.android.gms) owner="$gms";;
-                com.android.vending) owner="$store";;
-            esac
+        for pkg in com.google.android.gsf com.android.vending; do
+            apex_data_absent "$vault/$pkg" && apex_data_absent "$journal/$cls.$pkg" || return 1
+        done
+        for pkg in com.google.android.gms; do
+            owner="$gms"
             apex_data_plan "$cls" "$pkg" "$owner" "$policy" >/dev/null || return 1
             src="$(apex_data_plan_path "$cls" 0 "$pkg")" || return 1
             apex_data_absent "$vault/$pkg" && apex_data_absent "$journal/$cls.$pkg" || return 1
@@ -47,8 +46,10 @@ apex_batch_return()
         parent="$(apex_data_vault_parent "$cls" 0)" || return 1
         case "$vault" in "$parent"/degoogle-apex.*) ;; *) return 1;; esac
         [ "${vault%/*}" = "$parent" ] && apex_data_private "$vault" || return 1
-        apex_data_absent "$vault/com.google.android.gsf" && apex_data_absent "$journal/$cls.com.google.android.gsf" || return 1
-        for pkg in com.android.vending com.google.android.gms; do
+        for pkg in com.google.android.gsf com.android.vending; do
+            apex_data_absent "$vault/$pkg" && apex_data_absent "$journal/$cls.$pkg" || return 1
+        done
+        for pkg in com.google.android.gms; do
             "$guard" || return 1
             file="$journal/$cls.$pkg"
             if apex_data_absent "$file"; then
@@ -65,15 +66,12 @@ apex_batch_return()
 apex_batch_move()
 {
     local policy="$1" rename="$2" ce="$3" de="$4" journal="$5" guard="$6"
-    local gms="$7" store="$8" cls pkg owner vault
+    local gms="$7" cls pkg owner vault
     apex_batch_preflight "$@" || return 1
     for cls in ce de; do
         case "$cls" in ce) vault="$ce";; de) vault="$de";; esac
-        for pkg in com.google.android.gms com.android.vending; do
-            case "$pkg" in
-                com.google.android.gms) owner="$gms";;
-                com.android.vending) owner="$store";;
-            esac
+        for pkg in com.google.android.gms; do
+            owner="$gms"
             "$guard" || return 2
             if ! apex_data_move "$cls" "$pkg" "$owner" "$policy" "$rename" "$vault" "$journal"; then
                 apex_batch_return "$policy" "$rename" "$ce" "$de" "$journal" "$guard" && return 1
