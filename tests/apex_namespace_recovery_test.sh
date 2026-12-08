@@ -30,3 +30,22 @@ base; row 254:74 shared:3; reject undo
 base; row 254:74; row 254:74; reject undo
 base; row 254:74; busy=1; reject undo; busy=0; undo
 echo 'Namespace identity and rollback tests passed'
+# Inventory: every task namespace once, descriptor-pinned namespaces, and
+# refusal when an nsfs mount pins a namespace nothing else reaches.
+unset -f umount apex_txn_id
+P="$tmp/proc"; export APEX_PROC="$P"
+mk() { mkdir -p "$(dirname "$P/$1")"; printf '%s\n' "$2" > "$P/$1"; }
+mk 1/task/1/ns/mnt 'mnt:[1]'; mkdir -p "$P/1/fd"
+mk 2/task/2/ns/mnt 'mnt:[1]'; mk 2/task/3/ns/mnt 'mnt:[2]'; mkdir -p "$P/2/fd"
+mk 3/task/3/ns/mnt 'mnt:[1]'; mk 3/fd/5 'mnt:[9]'; mk 3/fd/6 'pipe:[77]'
+printf '20 1 0:4 mnt:[9] /dev/pinned rw - nsfs nsfs rw\n' > "$P/3/mountinfo"
+printf '1 0 7:88 / / ro - erofs /dev/block/loop11 ro\n' > "$P/1/mountinfo"
+readlink() { case "$1" in "$P"/*) cat "$1";; *) command readlink "$@";; esac; }
+inv="$(apex_ns_inventory)"
+[ "$(printf '%s\n' "$inv" | wc -l | tr -d ' ')" = 3 ]
+printf '%s\n' "$inv" | grep -qx "mnt:\[1\] $P/1/task/1/ns/mnt"
+printf '%s\n' "$inv" | grep -qx "mnt:\[2\] $P/2/task/3/ns/mnt"
+printf '%s\n' "$inv" | grep -qx "mnt:\[9\] $P/3/fd/5"
+printf '21 1 0:4 mnt:[42] /dev/orphan rw - nsfs nsfs rw\n' >> "$P/3/mountinfo"
+reject apex_ns_inventory
+echo 'Namespace inventory: task, thread and descriptor-pinned namespaces; orphan nsfs pin refused'

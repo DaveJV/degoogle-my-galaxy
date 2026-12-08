@@ -67,3 +67,40 @@ apex_ns_undo_one()
     now="$(apex_txn_id "$target")" || return 1
     [ "$now" = "$stock" ]
 }
+
+# Every reachable mount namespace once, as "<mnt:[id]> <nsenter path>":
+# task namespaces (all threads) and namespaces pinned only by open
+# descriptors. An nsfs mount pinning a namespace that no task or descriptor
+# reaches cannot be entered safely, so the whole inventory fails.
+apex_ns_inventory()
+{
+    local proc="${APEX_PROC:-/proc}" p t fd ns seen=" " out="" pinned root
+    for p in "$proc"/[0-9]*; do
+        [ -d "$p" ] || continue
+        for t in "$p"/task/[0-9]*; do
+            ns="$(readlink "$t/ns/mnt" 2>/dev/null)" || continue
+            case "$ns" in mnt:\[[0-9]*\]) ;; *) continue;; esac
+            case "$seen" in *" $ns "*) continue;; esac
+            seen="$seen$ns "
+            out="$out$ns $t/ns/mnt
+"
+        done
+        for fd in "$p"/fd/*; do
+            ns="$(readlink "$fd" 2>/dev/null)" || continue
+            case "$ns" in mnt:\[[0-9]*\]) ;; *) continue;; esac
+            case "$seen" in *" $ns "*) continue;; esac
+            seen="$seen$ns "
+            out="$out$ns $fd
+"
+        done
+    done
+    [ -n "$out" ] || return 1
+    # nsfs bind mounts: root field is the pinned namespace, fstype is nsfs.
+    pinned="$(for p in "$proc"/[0-9]*; do cat "$p/mountinfo" 2>/dev/null; done |
+        awk '{for(i=7;i<=NF && $i!="-";i++); if ($(i+1)=="nsfs") print $4}' | sort -u)"
+    for root in $pinned; do
+        case "$root" in mnt:\[[0-9]*\]) ;; *) continue;; esac
+        case "$seen" in *" $root "*) ;; *) return 1;; esac
+    done
+    printf '%s' "$out"
+}
